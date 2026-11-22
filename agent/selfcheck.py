@@ -50,8 +50,8 @@ _RETURN = re.compile(
 _RETURN_END = re.compile(
     r"\b(?:how about you|and you|and yourself|what about you|how are you|how're you|how have you been|"
     r"how(?:'s| is) it going(?: with you)?|how do you feel|how are you feeling|how are you holding up|"
-    r"you doing (?:ok|okay|alright|well)|how(?:'s| is) your day)(?:\s+(?:doing|today|tonight|now|"
-    r"this (?:morning|afternoon|evening)))*\W*$", re.I)
+    r"you doing (?:ok|okay|alright|well)|how(?:'s| is) your day)(?:\s+(?:doing|going|been|today|tonight|now|so far|"
+    r"this (?:morning|afternoon|evening)))*\W*$", re.I)   # "How's your day going?" (Nov 21, 10:56 call: the model answered)
 _GREET = re.compile(r"^\W*(?:(?:hey|hi|hello|good (?:morning|afternoon|evening)|thanks|thank you)\W*)+"
                     r"(?:(?:there|othos|osos|otis|azis|azos)\W*)*$", re.I)
 _WELL = re.compile(r"\b(?:well|good|great|fine|okay|ok|alright|not bad|wonderful|excellent|doing fine|can't complain)\b", re.I)
@@ -141,8 +141,13 @@ _GOOD = ["Running smoothly, thanks for asking.", "In good shape, thanks.", "All 
 _OK_DETAIL = ["My local model is up and I haven't hit a single error on this call.",
               "Everything I can check is in order, and this call's been error-free.",
               "My local model is answering and there haven't been any errors."]
-_SLOW = ["A bit sluggish, to be honest.", "Not at my quickest right now, honestly.", "Doing alright, though a little slow."]
-_TROUBLE = ["Honestly, not at my best.", "A bit off, if I'm honest."]
+# Neutral, never glum: "fine, just slower" is honest without sounding put-upon (the user, Nov 21: "A bit sluggish, to be
+# honest" and "just another day of listening to you" felt like "I'm only here because I have to be")
+_SLOW = ["I'm doing fine, thanks for asking, just running a little slower than usual.",
+         "Pretty good, thanks. I'm a bit slower than usual today.",
+         "Doing well, thanks, though I'm not at my quickest right now."]
+_TROUBLE = ["I'm okay, thanks for asking, though something isn't working quite right.",
+            "Mostly fine, thanks, but one thing isn't working as it should."]
 _SORRY = {"unwell": ["Sorry to hear that.", "Ah, that's rough."], "well": ["Glad to hear it.", "Good to hear."], "": [""]}
 
 

@@ -1059,14 +1059,7 @@ class FirestarterForm : Form
         plansButton.Click += (s, e) => LoadPlans(true);
         // close The Smithy and its worker, the same as the window's X (Nov 16, the user: there was no Close button)
         var closeButton = MakeButton("Close The Smithy", 22, gy + 158, 378);
-        closeButton.Click += (s, e) =>
-        {
-            if (runningTask != "" && ThemedBox.Show(this, "Task " + runningTask + " is running. Close The Smithy? " +
-                    "The task stops here and goes back in the queue; it picks up where it left off when The Smithy " +
-                    "starts again.", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                return;
-            Close();
-        };
+        closeButton.Click += (s, e) => AskClose();
 #else
         var wpButton = MakeButton("WordPress drafts\u2026", 22, gy + 82, 378);
         wpButton.Click += (s, e) => { using (var d = new WordPressForm()) d.ShowDialog(this); };
@@ -1081,6 +1074,13 @@ class FirestarterForm : Form
         // a new site, built on this PC after a plan and a yes (site_builds.py; the user, Nov 16)
         var buildButton = MakeButton("New site build…", 22, gy + 234, 378);
         buildButton.Click += (s, e) => { using (var d = new SiteBuildForm()) d.ShowDialog(this); };
+        // Close Firestarter and its worker, the same as the window's X: in the first column, low down on the same row as
+        // "New site build...", with clear space above it (the user, Nov 21)
+        cur = g1;
+        var closeFs = MakeButton("Close " + FirestarterApp.Name, 150, gy + 234, 250);
+        closeFs.Click += (s, e) => AskClose();
+        closeFs.FlatAppearance.BorderColor = Ember; closeFs.FlatAppearance.BorderSize = 2;   // the headings' orange, so it stands out
+        g1.Height = gy + 234 + 40;
 #endif
 
 #if SMITHY
@@ -1119,6 +1119,16 @@ class FirestarterForm : Form
         b.BackColor = PurpleFill; b.ForeColor = Ink;
         cur.Controls.Add(b);
         return b;
+    }
+
+    // the Close button's answer (both apps): when a task is running it asks first, in the themed box (Escape and X mean No)
+    void AskClose()
+    {
+        if (runningTask != "" && ThemedBox.Show(this, "Task " + runningTask + " is running. Close " + FirestarterApp.Name + "? " +
+                "The task stops here and goes back in the queue; it picks up where it left off when " + FirestarterApp.Name +
+                " starts again.", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+        Close();
     }
 
     // workers\<Name>.md, rewritten from the queue first so it's current

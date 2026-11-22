@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Smithy: what it may read and what it never does</title>
+<meta name="description" content="What files The Smithy may read, what it blocks, and what it never does with your computer.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="site" aria-label="Guide">
+  <div class="brand">Othos</div><div class="sub">The user guide</div>
+  <ol>
+    <li><a href="index.html">Start here</a></li>
+    <li><a href="install.html">Install</a></li>
+    <li><a href="first-call.html">Your first call</a></li>
+    <li><a href="make-it-yours.html">Make it yours</a></li>
+    <li><a href="everyday.html">Everyday use</a></li>
+    <li><a href="smithy.html" aria-current="page">The Smithy</a></li>
+    <li><a href="privacy.html">Privacy</a></li>
+    <li><a href="advanced.html">Advanced</a></li>
+    <li><a href="troubleshooting.html">Fixing problems</a></li>
+    <li><a href="words.html">Words explained</a></li>
+    <li><a href="about.html">About this guide</a></li>
+  </ol>
+</nav>
+<main>
+<h1>The Smithy: what it may read and what it never does</h1>
+<p class="lead">The Smithy reads only the code you allow it to read, and it never changes your computer. This page says exactly where those limits are.</p>
+
+<h2>What it may read</h2>
+<p>It reads files only from the folders you list as <code>code_folders</code> in <code>agent\smithy.json</code>. Nothing outside those folders is read.</p>
+
+<h2>What it always blocks</h2>
+<ul>
+  <li>Private files: <code>.env</code> files, keys, and your personal notes.</li>
+  <li>Anything that looks like a key or a password. Those are removed from the text before it reaches a model.</li>
+</ul>
+<p>These blocks are enforced by the program's code, not by asking the model nicely.</p>
+
+<h2>What it never does</h2>
+<ul>
+  <li>It never applies a change to your files.</li>
+  <li>It never runs a program, a script, or a test on your behalf.</li>
+  <li>It never installs anything.</li>
+  <li>It never sends, posts, or deletes anything on your behalf.</li>
+</ul>
+<p>Its results are only drafts. You read them, then make any change yourself.</p>
+
+<h2>What leaves your PC</h2>
+<p>By default, nothing does. The Smithy runs its own small model on your processor.</p>
+<ul>
+  <li><strong>Other model providers</strong> (for example Anthropic, DeepSeek or Mistral) are <strong>off until you turn one on</strong>, in The Smithy's <strong>Providers...</strong> window. Only then does a task that names that provider send its request out, after the same filter that removes personal details.</li>
+  <li><strong>Providers that may train on what you send</strong> are refused, unless you allow them.</li>
+  <li>Keys you type into <strong>Providers...</strong> are encrypted for your Windows account and kept outside the Othos folder, so they never end up in git.</li>
+  <li>There are daily limits on tokens and spending for each provider.</li>
+</ul>
+
+<h2>How it runs</h2>
+<ul>
+  <li>It uses your processor only, so it is slow but does not need a graphics card.</li>
+  <li>It pauses while a processor-heavy game is running.</li>
+</ul>
+
+<details>
+<summary>Advanced: the full details</summary>
+<p>The complete settings, the command line, and the list of providers are in <code>agent\SMITHY.md</code>.</p>
+</details>
+
+<div class="pager"><a href="smithy-results.html">← Results and keep or discard</a><a href="privacy.html">Next: Privacy →</a></div>
+<footer>This guide works offline: open <code>index.html</code> from the folder it came in. It loads nothing from the internet.</footer>
+</main>
+</div>
+</body>
+</html>

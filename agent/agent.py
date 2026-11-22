@@ -466,13 +466,7 @@ _CLAIMS = ("let me check", "let me look", "let me search", "let me see if i can 
            "i'm checking", "i'm looking that up", "i'm looking it up", "searching now", "searching for", "checking now",
            # said as done, with nothing searched (Nov 19, 13:34: "I've looked up some options for you" after a yes)
            "i've looked up", "i have looked up", "i've searched", "i have searched", "i've done a search",
-           "i've done a web search", "i've run a search",
-           # Nov 21, 00:21 call: said with nothing searched
-           "let me see what i can find", "let me see what i can dig up", "let me try that again", "let me try again",
-           "let me try it again", "let me try the search again", "let me search again", "let me look again",
-           # Nov 21, 00:51 call: "Now, let's check the reviews...", "Let's see what I can find."
-           "let's check", "let's look", "let's search", "let's find out", "let's see what i can find",
-           "let's see if i can find", "let's do a search", "let's do a quick search", "let's google")
+           "i've done a web search", "i've run a search")
 _CLAIM_LEAD = re.compile(r"^(?:ok(?:ay)?|sure|alright|all right)\b\W*")
 
 
@@ -486,6 +480,8 @@ def _claim_state(held: str) -> str:
         if t.startswith(c) and (len(t) == len(c) or not t[len(c)].isalnum()):
             return "yes"
     return "maybe" if any(c.startswith(t.rstrip()) for c in _CLAIMS) and not t.endswith((".", "!", "?")) else "no"
+
+
 # llama3.2 sometimes starts a reply with its own role label: "assistant\n\nHello..."
 _ROLE_PREFIX = re.compile(r"^\s*assistant\s*:?\s*\n+", re.IGNORECASE)
 _ROLE_ONLY = re.compile(r"^\s*assistant\s*[:.!]?\s*$", re.IGNORECASE)  # checked once the reply has ended
@@ -704,53 +700,35 @@ def _offer_topic(chat_ctx) -> str | None:
         t = _OFFER_TAIL.sub("", t).strip(" ,;:")
         if len(re.findall(r"\w+", t)) >= 2 and not re.fullmatch(r"(?i)(?:it|that|this|anything|something|more)\b.*", t):
             return t
-    # "I don't know much about hairless cat breeds. Would you like me to look that up for you?": the offer says
-    # "that", so the topic is what Othos said it didn't know (Nov 21, 00:21 call: the yes searched nothing)
-    if m := _DONT_KNOW_TOPIC.search(said):
-        t = _OFFER_TAIL.sub("", m.group("t")).strip(" ,;:")
-        if len(re.findall(r"\w+", t)) >= 2 or (t and not _REFERS_BACK.fullmatch(t)):
-            return t
     return None
 
 
-# "What happened to your search?", "Did you find anything?", "Oh, it's stuck.", "Has it been interrupted again?": a
-# question about Othos's own search, answered by code from what really happened (Nov 21, 00:21 call: it was searched
-# as "what happened to your?", then the model made up "my search got stuck" and "Yes, it has")
+# "Othos, what happened to your search?": only that question, as a whole turn, is answered from what really happened
+# (it never starts a search). Wider wordings took "The jar lid, it's stuck" and "sources for the last search" too
+# (Nov 21 handoff check); widen this only with tests/test_should_not_trigger.py passing.
 _ASKS_SEARCH_STATUS = re.compile(
-    r"\b(?:what(?:'s| has| is)? happen(?:ed|ing) (?:to|with) (?:your|the|that|my) (?:search|lookup|look-up|results?)|"
-    r"(?:did|have|has) (?:you|it|the search|your search) (?:search(?:ed)?|look(?:ed)? (?:it|that) up|find anything|"
-    r"found anything|(?:get|got|been) (?:stuck|interrupted|cut off)|go through|gone through)|"
-    r"(?:where(?:'s| is)|what about|any luck (?:with|on)) (?:the|your|that|my) search|"
-    r"(?:is|was) (?:it|the search|your search) (?:still )?(?:stuck|interrupted|searching)|"
-    r"(?:it|the search|your search|you)(?:'s|'re| is| are| got| get)? (?:a |still )?stuck|any luck)\b", re.I)
-_SEARCH_NAMED = re.compile(r"\bsearch(?:es|ing)?\b", re.I)
+    r"^\W*(?:(?:othos|osos|okay|ok|so)\W+)*what(?:'s| has| is)? happen(?:ed|ing) (?:to|with) (?:your|the|that) "
+    r"(?:last )?search(?:\W+othos)?\W*$", re.I)
 
 
-def _asks_search_status(text: str, chat_ctx) -> bool:
-    """A question about Othos's own search (not a new search: "Did you search for X?" is a request). Unless it names
-    the search, it counts only when this call had a search or Othos's last reply spoke of looking something up."""
-    if not _ASKS_SEARCH_STATUS.search(text or "") or re.search(
-            r"\b(?:search(?:ed)?|look(?:ed)?)\s+(?:for|into|about)\s+\w", text, re.I):
-        return False
-    if _SEARCH_NAMED.search(text):
-        return True
-    searched = any(isinstance(i, llm.FunctionCall) and i.name == "web_search" for i in chat_ctx.items)
-    return searched or _offered_lookup(chat_ctx) or _claim_said(_last_said(chat_ctx))
+def _asks_search_status(text: str) -> bool:
+    return bool(_ASKS_SEARCH_STATUS.match(text or ""))
 
 
-def _claim_said(said: str) -> bool:
-    """Othos's reply said it was looking something up, anywhere in it ("...Let me try that again.")."""
-    return any(_claim_state(s) == "yes" for s in re.split(r"(?<=[.!?])\s+", said or "") if s)
+SOURCE_LOOKBACK_TURNS = 3   # "cite your source" can mean a search this many of the user's turns back
 
 
-def _ends_with_claim(said: str) -> bool:
-    """The reply's last sentence promises a lookup ("...Now, let's check the reviews..."): nothing follows it, so no
-    search will happen unless code runs one."""
-    sents = [s for s in re.split(r"(?<=[.!?])\s+", (said or "").strip()) if s.strip(" .!?")]
-    if not sents:
-        return False
-    last = re.sub(r"^\W*(?:(?:now|so|okay|ok|alright|all right|well|then|first)\W+)*", "", sents[-1], flags=re.I)
-    return _claim_state(last) == "yes"
+def _searched_lately(chat_ctx, turns: int) -> bool:
+    """A web search ran within the user's last `turns` turns (not counting this one)."""
+    seen = 0
+    for i in reversed(chat_ctx.items[:-1]):
+        if isinstance(i, llm.FunctionCall) and i.name == "web_search":
+            return True
+        if isinstance(i, llm.ChatMessage) and i.role == "user":
+            seen += 1
+            if seen >= turns:
+                return False
+    return False
 
 
 def _search_status(chat_ctx) -> str:
@@ -775,26 +753,6 @@ def _search_status(chat_ctx) -> str:
         return f"My search for {q} didn't go through: it failed before it could run. Would you like me to search for {q} now?"
     return (f"My last search was for {q}, and what I told you came from it. If that wasn't what you wanted, "
             "what would you like me to search for?")
-
-
-# "I wonder which one has the best reviews", "Which of them is closest?" after a list of results (Nov 21, 00:51 call:
-# "one" refers back, so the model had to write the search, and it never finished)
-_WHICH_OF = re.compile(r"\bwhich\s+(?:(?:one|ones)(?:\s+of\s+(?:them|those|these|the\s+\w+))?|of\s+(?:them|those|"
-                       r"these|the\s+\w+))(?:\s+(?:sites?|websites?|stores?|shops?|places?|breeders?|catteries|"
-                       r"sellers?|options|results|ones|companies|brands))?\s+(?:(?:has|have|is|are|gets|got|"
-                       r"offers?|sells?)\s+)?(?:the\s+)?(?P<what>[^.?!,]{3,60})", re.I)
-
-
-def _which_of_list(text: str, last_query: str) -> str | None:
-    """The last search's query plus what the user asked of its results: "which one has the best reviews" after
-    "hairless cat breeders near Springfield, OH" -> "hairless cat breeders near Springfield, OH best reviews"."""
-    m = _WHICH_OF.search(text or "")
-    if not (m and last_query):
-        return None
-    what = m.group("what").strip()
-    if _PERSONAL.search(what) or not re.search(r"\w{3,}", what):
-        return None
-    return f"{last_query.rstrip('?.! ')} {what}"
 
 
 READ_OUT_NOTE ="(Read out to the user word for word: see the next reply.)"
@@ -822,15 +780,9 @@ def _for_model(chat_ctx):
     return ctx
 
 
-_DONT_KNOW_TOPIC = re.compile(
-    r"\b(?:(?:i\s+)?(?:don't|do not)\s+know\s+(?:much|a lot|a great deal|enough|anything|too much)\s+about|"
-    r"i'?m\s+not\s+(?:sure|familiar)\s+(?:about|with)|i\s+(?:don't|do not)\s+have\s+(?:much\s+)?"
-    r"(?:information|info|details)\s+(?:on|about))\s+(?:the\s+)?(?P<t>[^.?!,]{3,80})", re.I)
-
-
 SELF_CHECK_MEMORY_S = 600  # "Could you expand on that?" is about the self-check for this long after it
 SEARCH_SILENCE_S = 3.0     # a turn that may search says "One moment." after this long with nothing from the model
-SHOW_THINKING_AFTER_S = 1.6   # ...and once that's been said, the screen shows "thinking" while the model still works
+SHOW_THINKING_AFTER_S = 1.6  # ...and once that's been said, the screen shows "thinking" while the model still works
 _SILENT = object()
 
 
@@ -1035,9 +987,7 @@ _ASKS_SEARCH = re.compile(
     r"who (is|was|are|were|won|wins|made|makes|invented|owns|plays)|who's|winner|score|results of|where (is|are|was|can|do)|when (is|was|did|does|do|will)|"
     r"how (do|does|did|to|can|many|long|far|old)|why (is|are|do|does|did)|"
     # "Well, tell me a little bit about hairless cats." didn't search (Nov 20, 8:47 call)
-    r"tell me (?:a little bit |a little |a bit |something |more |all )?about|explain|"
-    # "I wanna know about hairless cats." (Nov 21, 01:47 call: no search was offered)
-    r"(?:wanna|want to|wanted to|would like to|'d like to) (?:know|learn|hear) (?:a little bit |a bit |more )?about)\b",
+    r"tell me (?:a little bit |a little |a bit |something |more |all )?about|explain)\b",
     re.IGNORECASE,
 )
 _ASKS_WEATHER = re.compile(
@@ -1370,34 +1320,15 @@ _BUY_ITEM = re.compile(
     r"\bwhere\s+(?:(?:can|could|do|should|would|might)\s+(?:i|we)\s+|to\s+)(?:go\s+to\s+)?"
     r"(?:get|buy|find|purchase|pick\s+up|order)\s+(?P<item>[^?.!,]+?)"
     r"(?:\s+(?:near\s+me|near\s+here|nearby|around\s+here|around\s+me|locally|in\s+my\s+area|in\s+town|close\s+by|"
-    r"close\s+to\s+me|from\s+here|in\s+(?:the|this)\s+area|local(?:ly)?\s+to\s+me))?\s*[?.!]*$", re.I)
-# "Is there anywhere I can buy a broadfork in the area?" (Nov 21, 01:47 call: "where can I" was needed)
-_BUY_ANYWHERE = re.compile(
-    r"\b(?:any|some)where\s+(?:that\s+|where\s+)?(?:i|we)\s+(?:can|could|might|would|should)\s+(?:go\s+to\s+)?"
-    r"(?:get|buy|find|purchase|pick\s+up|order)\s+(?P<item>[^?.!,]+?)"
-    r"(?:\s+(?:near\s+me|near\s+here|nearby|around\s+here|around\s+me|locally|in\s+my\s+area|in\s+town|close\s+by|"
-    r"close\s+to\s+me|from\s+here|in\s+(?:the|this)\s+area|local(?:ly)?\s+to\s+me))?\s*[?.!]*$", re.I)
-# "Does anywhere local to me sell them?", "Is there a store nearby that carries broadforks?", "Who sells them around
-# here?" (Nov 21, 01:15 call: not recognised, so no search was offered and the model said "I don't know")
-_SELLS_ITEM = re.compile(
-    r"\b(?:does|do|is\s+there|are\s+there|who|which\s+(?:stores?|shops?|places?))\s+"
-    r"(?:(?:any(?:where|one|body)?|some(?:where|one|body)?|a|an)\s+)?(?:(?:stores?|shops?|places?|businesses?)\s+)?"
-    r"(?:(?:local(?:ly)?(?:\s+to\s+(?:me|us|here))?|nearby|close\s+by|(?:near|around|close\s+to)\s+(?:me|here|us)|"
-    r"in\s+(?:my\s+area|town))\s+)?(?:that\s+|which\s+|who\s+)?(?:sells?|carr(?:y|ies)|stocks?|has|have)\s+"
-    r"(?P<item>[^?.!,]+?)(?:\s+(?:near\s+me|near\s+here|nearby|around\s+here|around\s+me|locally|in\s+my\s+area|"
-    r"in\s+town|close\s+by|close\s+to\s+me))?\s*[?.!]*$", re.I)
-_LOCAL_WORD = re.compile(r"\b(?:local(?:ly)?|nearby|near\s+(?:me|here)|around\s+(?:here|me)|close\s+(?:by|to\s+me)|"
-                         r"in\s+(?:my\s+area|town|the\s+area|this\s+area))\b", re.I)
+    r"close\s+to\s+me|from\s+here))?\s*[?.!]*$", re.I)
 # "Can you suggest any in my area?": "any" is the breeders from two turns before, about hairless cats (Nov 20)
 _IN_MY_AREA = re.compile(r"\b(?:in\s+my\s+area|near\s+me|nearby|around\s+here|around\s+me|close\s+by|locally|"
-                         r"close\s+to\s+me|in\s+town|in\s+(?:the|this)\s+area|local\s+to\s+(?:me|us|here))\b", re.I)
+                         r"close\s+to\s+me|in\s+town)\b", re.I)
 # what "any" means in "Can you suggest any in my area?": places and people, not "health" or "food" (Nov 20)
 _PLACE_NOUN = re.compile(r"\b(?:breeders?|vets?|veterinarians?|veterinary clinics?|shelters?|rescues?|stores?|shops?|"
                          r"nurser(?:y|ies)|trainers?|groomers?|classes|clubs?|groups?|kennels?|cattery|catteries|farms?|"
                          r"dealers?|sellers?|suppliers?|markets?|clinics?|doctors?|dentists?|mechanics?|restaurants?)\b",
                          re.I)
-# "Are there any local breeders?": "local" right before the place (not "local news") (Nov 21, 01:47 call)
-_LOCAL_PLACE = re.compile(r"\blocal\s+(?:[\w'-]+\s+){0,3}?" + _PLACE_NOUN.pattern, re.I)
 _ASKS_FOR_PLACES = re.compile(r"\b(?:suggest|recommend|find|know\s+(?:of|any)|are\s+there|is\s+there|any|some|"
                               r"good\s+ones?|options)\b", re.I)
 
@@ -1421,7 +1352,7 @@ def _local_query(text: str, recent: list[str], subject: str) -> str | None:
     t = re.sub(r"^\W*(?:(?:hey|hi|ok|okay|so|and|but|also|well)\W+)*(?:othos\W+)?", "", _as_othos(text).strip(),
                flags=re.I)
     t = re.sub(r"^(?:othos\W+)", "", t, flags=re.I)
-    m = _BUY_ITEM.search(t) or _BUY_ANYWHERE.search(t) or (_LOCAL_WORD.search(t) and _SELLS_ITEM.search(t))
+    m = _BUY_ITEM.search(t)
     if m:
         item = re.sub(r"\s+", " ", m.group("item")).strip()
         if _POINTS_BACK.fullmatch(item):
@@ -1429,89 +1360,13 @@ def _local_query(text: str, recent: list[str], subject: str) -> str | None:
             item = _subject_core(subject)
         if item and len(re.findall(r"\w+", item)) <= 6 and not _PERSONAL.search(item):
             return f"where to buy {item} near me"     # stores near home first (the user, Nov 20)
-    if (_IN_MY_AREA.search(t) or _LOCAL_PLACE.search(t)) and _ASKS_FOR_PLACES.search(t):
+    if _IN_MY_AREA.search(t) and _ASKS_FOR_PLACES.search(t) and subject:
         own = _PLACE_NOUN.search(t)
         noun = own.group(0) if own else next(
             (mm.group(0) for r in reversed(recent) for mm in [_PLACE_NOUN.search(r)] if mm), "")
-        named = _named_kind(t[:own.start()]) if own else ""
-        if noun and named:
-            # "Are there any pixie bob breeders in my area?" after hairless cats: the user's own words, with the earlier
-            # subject's animal (Nov 21, 01:15 call: the old subject was searched instead)
-            # (the animal only for animal places: "feed stores" after broadforks stays "feed stores")
-            kind = _kind_word(subject) if _ANIMAL_PLACE.fullmatch(noun) else ""
-            return " ".join(w for w in (named, "" if not kind or kind.lower() in named.lower() else kind, noun, "near me")
-                            if w)
-        if noun and subject:
-            # ("hairless cat breeds" + "breeders" -> "hairless cat breeders": Nov 21, 01:15 call)
-            subject = re.sub(r"(?i)\s+(?:breeds?|kinds?|types?|varieties)\b", "", subject).strip()
+        if noun:
             return f"{subject} {noun} near me"
     return None
-
-
-_ANIMAL_PLACE = re.compile(r"(?i)breeders?|vets?|veterinarians?|veterinary clinics?|shelters?|rescues?|trainers?|"
-                           r"groomers?|kennels?|cattery|catteries")
-_NAMED_LEAD = re.compile(r"\b(?:any|some|good|the|of|for|there|suggest|recommend|find|know(?:\s+of)?)\s+"
-                         r"(?P<w>(?:[\w'-]+\s+){1,4})$", re.I)
-_NOT_A_KIND = re.compile(r"^(?:(?:good|best|great|reputable|reliable|decent|local|nearby|other|more|new|cheap|"
-                         r"affordable|nice|real|actual|any|some|the)\s+)+", re.I)
-
-
-def _named_kind(before_noun: str) -> str:
-    """The words the user put before the place noun: "Are there any pixie bob breeders" -> "pixie bob" ("good" and the like
-    don't count)."""
-    m = _NAMED_LEAD.search(before_noun + " ")
-    if not m:
-        return ""
-    words = _NOT_A_KIND.sub("", m.group("w").strip() + " ").strip()
-    return "" if not words or _PERSONAL.search(words) or _ABOUT_OTHOS.search(words) else words
-
-
-def _kind_word(subject: str) -> str:
-    """The animal or thing an earlier subject is about: "hairless cat breeds" / "hairless cats breeders" -> "cat"."""
-    words = [w for w in re.findall(r"[\w'-]+", re.split(r"(?i)\s+near\s+", _subject_core(subject))[0])
-             if not re.fullmatch(r"(?i)breeds?|kinds?|types?|variet(?:y|ies)", w) and not _PLACE_NOUN.fullmatch(w)]
-    if not words:
-        return ""
-    w = words[-1]
-    return w[:-1] if len(w) > 3 and w.lower().endswith("s") and not w.lower().endswith("ss") else w
-
-
-# words that make a short sentence chit-chat, not a topic ("Not much.", "Thanks.", "It's a new day.")
-_NOT_TOPIC_WORD = re.compile(r"\b(?:not|no|nope|yes|yeah|much|thanks|thank|okay|ok|hi|hello|hey|bye|good|morning|"
-                             r"afternoon|evening|night|day|is|are|was|were|it's|that's|i|i'm|you|sure|nothing|fine|"
-                             r"great|cool|nice|well|so|um|uh|oh|right|alright|anyway)\b", re.I)
-# "let's talk about X", "I want to know about X": only X is the topic (Nov 21, 00:51 call: "let's talk about hairless
-# cats" was searched, kept as the subject, and carried into the breeders search)
-_TOPIC_LEAD = re.compile(
-    r"^\W*(?:(?:so|um|uh|well|okay|ok|and|now|alright|all right|hey|othos)\W+)*(?:(?:let's|let us|can we|could we)\s+"
-    r"(?:talk|chat|hear)\s+(?:a\s+(?:little\s+)?(?:bit\s+)?)?about|i\s+(?:want|would like|'d like)\s+to\s+(?:know|learn|"
-    r"hear|talk)\s+(?:a\s+(?:little\s+)?(?:bit\s+)?|more\s+)?about|"
-    # "I really like talking about hairless cats." (Nov 21, 01:15 call)
-    r"i\s+(?:really\s+|just\s+)?(?:like|love|enjoy)\s+(?:talking|hearing|learning|reading)\s+about|"
-    # "I wanna know about hairless cats." (Nov 21, 01:47 call)
-    r"(?:i\s+)?(?:wanna|want\s+to|wanted\s+to)\s+(?:know|learn|hear|talk)\s+(?:a\s+(?:little\s+)?(?:bit\s+)?|more\s+)?"
-    r"about)\s+", re.I)
-_THEM_WORD = re.compile(r"\b(?:them|it|they|those|these)\b", re.I)
-
-
-# A yes in more words, to Othos's offer to look something up: "Would love it if you would web underscore search that",
-# "I'd love that", "Sure, go ahead and search it" (Nov 21, 01:47 call: only short yeses counted, so the model wrote it)
-_WORDY_YES = re.compile(
-    r"^\W*(?:(?:othos|osos)\W+)?(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|go ahead|absolutely|definitely|of course|"
-    r"by all means|sounds good|that would be (?:great|nice|good|lovely|helpful)|that'?d be (?:great|nice|good|lovely)|"
-    r"(?:i\s+would|i'd|would)\s+(?:love|like|appreciate)(?:\s+(?:it|that|to))?)\b", re.I)
-
-
-def _says_yes(text: str) -> bool:
-    """A yes, short ("Please do.") or in more words that only ask Othos to go ahead (no new topic of its own)."""
-    t = (text or "").strip()
-    if _YES_ONLY.match(t):
-        return True
-    if not _WORDY_YES.match(t) or re.search(r"\b(?:no|not|don't|never ?mind)\b", t, re.I) or len(t.split()) > 14:
-        return False
-    rest = re.sub(r"\b(?:web\s+(?:underscore\s+)?search|search|look|check|find|do|it|that|this|up|if|you|would|"
-                  r"could|please|go|ahead|and|for|me|thanks?|thank)\b", " ", _WORDY_YES.sub("", t), flags=re.I)
-    return len(re.findall(r"[a-z]{3,}", rest, re.I)) == 0
 
 
 # A turn that lets an unfinished one go: thanks, okay, never mind, stop, bye
@@ -1520,70 +1375,24 @@ _MOVED_ON = re.compile(r"^\W*(?:(?:ok(?:ay)?|alright|all right|thanks|thank you(
                        r"good ?night|othos|osos|cool|great|got it|sounds good)\W*)+$", re.I)
 
 
-TOPIC_MEMORY_TURNS = 3   # a topic the user named still answers "them" this many turns later
-# "about them", "on it", or "they / those / these" anywhere ("Is it going to rain?" keeps its "it")
-_THEM_SLOT = re.compile(r"\b(?:about|on|of|for)\s+(them|it|those|these)\b|\b(they|them|those|these)\b", re.I)
-
-
-def _stated_topic(text: str) -> str:
-    """The topic the user named in this turn: "I wanna know about hairless cats." / "Hairless cats." -> "hairless cats";
-    '' when none (chit-chat like "Not much." never counts)."""
-    for s in reversed([s for s in re.split(r"(?<=[.!?])\s+", _as_othos(text or "").strip()) if s]):
-        led = bool(_TOPIC_LEAD.search(s))
-        if not led and _QUESTION.search(s):
-            continue
-        topic = _bare_topic(_TOPIC_LEAD.sub("", s))
-        if topic and not _NOT_TOPIC_WORD.search(topic) and _without_small_talk(s) and not _THEM_WORD.fullmatch(topic):
-            return topic
-    return ""
-
-
-def _topic_into(ask: str, topic: str) -> str:
-    """"Can you tell me a little bit about them?" + "hairless cats" -> "...about hairless cats?"."""
-    m = _THEM_SLOT.search(ask)
-    if not m:
-        return ask
-    g = 1 if m.group(1) else 2
-    return ask[:m.start(g)] + topic + ask[m.end(g):]
-
-
-def _named_before(ask: str, before: list[str]) -> str:
-    """"Hairless cats. Othos, tell me about them.": the "them" in the asking sentence is the topic named just before
-    it in the same turn, so the query is "hairless cats" (Nov 21, 00:21 call: "them" made the code give up, and the
-    model's own search failed). The ask is returned unchanged when no earlier sentence is a bare topic."""
-    m = _THEM_WORD.search(ask)
-    if not m:
-        return ask
-    for s in reversed(before):
-        topic = _bare_topic(_TOPIC_LEAD.sub("", s))   # "So let's talk about hairless cats." -> "hairless cats"
-        if topic and not _NOT_TOPIC_WORD.search(topic) and _without_small_talk(s):
-            return ask[:m.start()] + topic + ask[m.end():]
-    return ask
-
-
 def _query_from(text: str, chat_ctx) -> str | None:
     """The user's request cut down to a search query, or None when the model should
     write it. 'Othos, what are the main islands in the US Virgin Islands? Please
     look it up as well.' -> 'what are the main islands in the US Virgin Islands?'"""
-    # "Tell me more about broadforks.", "Let's talk about broadforks.": one word is a whole topic
-    asked_about = bool(_DEFINITION.search(text) or _TOPIC_LEAD.search(text))
+    asked_about = bool(_DEFINITION.search(text))   # "Tell me more about broadforks.": one word is a whole topic
     text = _without_small_talk(text) or text  # "Good morning, Othos. What's..." -> "What's..."
     # "Nicely done. Let's see. Othos can you tell me about..." was searched whole (Nov 10
     # call): with several sentences, search with the last one that asks something
     sents = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
     if len(sents) > 1:
         asks = [s for s in sents if _QUESTION.search(s) or re.search(
-            r"\b(?:tell me|search|look up|look into|can you|could you|would you|find out|explain)\b", s, re.I)
-            or _TOPIC_LEAD.search(s)]   # "...I wanna know about hairless cats." is the ask (Nov 21, 01:47 call)
+            r"\b(?:tell me|search|look up|look into|can you|could you|would you|find out|explain)\b", s, re.I)]
         if asks:
-            text = _named_before(asks[-1], [s for s in sents[:sents.index(asks[-1])]
-                                            if s not in asks or _TOPIC_LEAD.search(s)])
+            text = asks[-1]
     said_before = any(isinstance(i, llm.ChatMessage) and i.role == "user" for i in chat_ctx.items[:-1])
     if said_before and _LOOK_BACK.search(text):
         return None  # "You should look that up for me": the filler words below would drop the "that"; the model knows what it was
     text = _spoken_models(text)  # "RTX four sixty Ti" -> "RTX 4060 Ti"
-    # "I wanna know about hairless cats" -> "hairless cats": the "I" there isn't personal (Nov 21, 01:47 call)
-    text = _TOPIC_LEAD.sub("", text) or text
     # "Griffin, g r I f f I n": the spelled "I" made it personal, so the model wrote the
     # query (63 s, Nov 10 call); letters said one by one are one word
     text = sources.join_spelled(text)
@@ -1611,9 +1420,6 @@ def _query_from(text: str, chat_ctx) -> str | None:
     # what "tell me" and "look up" leave behind (Nov 20, 8:47 call): "a little bit about hairless cats" -> "hairless
     # cats", "Why don't you Broad Forks then?" -> "Broad Forks"
     q = re.sub(r"^(?:(?:a little bit|a little|a bit|something|more|all|everything)\s+)?about\s+", "", q, flags=re.I)
-    q = _TOPIC_LEAD.sub("", q)   # "let's talk about hairless cats" -> "hairless cats" (Nov 21, 00:51 call)
-    # what "What can you tell me about X?" leaves: "What about X?" -> "X" (not "how about you")
-    q = re.sub(r"^(?:what|how) about\s+(?!(?:you|yours|yourself)\b)", "", q, flags=re.I)
     q = re.sub(r"^(?:why (?:don't|do not) you|how about you|maybe you (?:could|can|should)|you (?:could|should|can))"
                r"\b[\s,]*", "", q, flags=re.I)
     if _SEARCH_WORDS.search(text) or re.search(r"\bwhy (?:don't|do not) you\b", text, re.I):
@@ -2407,12 +2213,6 @@ def _tool_names_for(text: str, has_results: bool) -> set[str]:
         return names  # "How old am I?": answer from what Othos knows, no search
     if _RESEARCH.search(text) and (has_results or not _RESEARCH_ONLY.search(text)):
         names.add("web_search")  # "Please research the game...", "verify that"
-    for s in re.split(r"(?<=[.!?])\s+", text):
-        # "You know what I wanna talk about? I wanna know about hairless cats.": judged by the topic after the lead-in,
-        # not the "you" before it (Nov 21, 01:47 call: no search was offered)
-        about = _TOPIC_LEAD.sub("", s) if _TOPIC_LEAD.search(s) else ""
-        if re.search(r"\w{3,}", about) and not _PERSONAL.search(about) and not _ABOUT_OTHOS.search(about):
-            names.add("web_search")
     topic = _curious_topic(text)
     if topic and not _PERSONAL.search(topic) and not _ABOUT_OTHOS.search(topic):
         names.add("web_search")  # "I wonder how tall Everest is": judged by its topic
@@ -3191,7 +2991,9 @@ class Assistant(Agent):
             "or how you work, just say you don't know; never make up a reason. "
             "Don't address the user by name in normal replies; use their name only "
             "when greeting them, saying goodbye, or for urgent emphasis. "
-            "Mention the date or time only when asked."
+            "Mention the date or time only when asked. "
+            "If asked how you are or how your day is going, answer briefly and kindly, neutral or warm, "
+            "never as if you're only there because you have to be."
         )
         if profile:
             instructions += "\n\nAbout the user and how they like you to behave:\n" + profile
@@ -3264,6 +3066,14 @@ class Assistant(Agent):
     def _source_reply(self, chat_ctx) -> str:
         """For an answer that didn't come from a search: "my own general knowledge", with an offer to look the topic
         up, worded so a yes searches it (_offer_topic). A searched answer's sites are named further on."""
+        if self._results and _searched_lately(chat_ctx, SOURCE_LOOKBACK_TURNS):
+            # "I'd like you to cite your source" about the breed list a search gave two turns before (Nov 21, 10:56
+            # call: it said "my own general knowledge"): name that search's sites
+            sites = list(dict.fromkeys(_source_name(r.get("url", "")) for r in self._results[:4] if r.get("url")))
+            if sites:
+                listed = sites[0] if len(sites) == 1 else ", ".join(sites[:-1]) + f" and {sites[-1]}"
+                about = f", for {self._last_query}," if self._last_query else ""
+                return (f"My last reply didn't come from a search, but my last search{about} came from {listed}.")
         topic = _earlier_question(chat_ctx)
         topic = re.sub(r"[?.!]+$", "", topic or "").strip()
         if topic:
@@ -3318,21 +3128,6 @@ class Assistant(Agent):
             else:
                 # "What are its" + "last two task results?": answered as one question
                 self._user_text = _as_othos(before[-1]).strip().rstrip(",") + " " + self._user_text
-        if before and not _dangling(before[-1]) and _THEM_WORD.search(self._user_text):
-            # "I really like talking about hairless cats." + "What can you tell me about them?" with no reply between:
-            # "them" is the topic the user just named (Nov 21, 01:15 call: the model wrote the search, 17 s)
-            earlier = [s for b in before for s in re.split(r"(?<=[.!?])\s+", _as_othos(b).strip()) if s]
-            self._user_text = _named_before(self._user_text, earlier)
-        self._turn_no = getattr(self, "_turn_no", 0) + 1
-        topic, when = getattr(self, "_her_topic", ("", 0))
-        if (topic and self._turn_no - when <= TOPIC_MEMORY_TURNS and not _stated_topic(self._user_text)
-                and (said := _topic_into(self._user_text, topic)) != self._user_text):
-            # "I wanna know about hairless cats." -> Othos answers -> "Can you tell me a little bit about them?": "them"
-            # is what the user named a turn or two before (Nov 21, 01:47 call: the model wrote the search, 24 s)
-            log.info("'them' taken as the topic the user named: %r", topic)
-            self._user_text = said
-        if stated := _stated_topic(self._user_text):
-            self._her_topic = (stated, self._turn_no)
         if _dangling(self._user_text):
             self._wait_rest = True   # still talking: no tools, no reply (llm_node)
             self._allowed = set()
@@ -3341,14 +3136,10 @@ class Assistant(Agent):
         if "web_search" not in allowed and _local_query(self._user_text, self._recent_user,
                                                          getattr(self, "_last_subject", "")):
             allowed = allowed | {"web_search"}   # "Where could I buy one locally?" after broadforks (Nov 20, 8:20 call)
-        if "web_search" not in allowed and _says_yes(self._user_text) and _offered_lookup(chat_ctx):
-            # a yes to Othos's own offer can always search: when code can't tell the topic, the model writes the query
-            # (Nov 21, 00:21 call: no tool was offered, and the model said "Let me see what I can find" and stopped)
-            allowed = allowed | {"web_search"}
         if self._recent_pic() and _LOOK_FOLLOWUP.search(self._user_text) \
                 and not _ASKS_NOTES.search(self._user_text):
             allowed = {"look"}  # "Am I holding anything?" just after a look: ask that picture
-        if _asks_search_status(self._user_text, chat_ctx):
+        if _asks_search_status(self._user_text):
             allowed = set()   # "What happened to your search?" is answered by code (llm_node), never searched
         if self._wants_more(chat_ctx):
             allowed.add("more_results")
@@ -3681,7 +3472,7 @@ class Assistant(Agent):
                     )]),
                 )
                 return
-        if (isinstance(last, llm.ChatMessage) and last.role == "user" and _says_yes(self._user_text)
+        if (isinstance(last, llm.ChatMessage) and last.role == "user" and _YES_ONLY.match(self._user_text.strip())
                 and _offered_lookup(chat_ctx)
                 and (q := _offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx))):
             # "Please do." to the model's own "Can I look that up for you?": search the question it offered to look
@@ -3696,7 +3487,7 @@ class Assistant(Agent):
                 )]),
             )
             return
-        if isinstance(last, llm.ChatMessage) and last.role == "user" and _asks_search_status(self._user_text, chat_ctx):
+        if isinstance(last, llm.ChatMessage) and last.role == "user" and _asks_search_status(self._user_text):
             reply = _search_status(chat_ctx)
             log.info("search status answered by code: %r", reply)
             yield reply
@@ -3802,7 +3593,6 @@ class Assistant(Agent):
                      # "Please verify that" / "double-check it": search the last topic again, deeper
                      or (self._last_query if _RESEARCH_ONLY.search(self._user_text) else None)
                      or _local_query(self._user_text, self._recent_user, getattr(self, "_last_subject", ""))
-                     or (_which_of_list(self._user_text, self._last_query) if self._results else None)
                      or _query_from(self._user_text, chat_ctx))):
             # Search with the user's own words, so the model doesn't spend 5-11 s
             # writing the call. Falls back to the model for follow-ups and anything personal.
@@ -3922,11 +3712,9 @@ class Assistant(Agent):
         # a reply to the user's own words, not to a search result: "I found that..." can't be true (no search has run)
         claimf = _ClaimFilter() if isinstance(last, llm.ChatMessage) and last.role == "user" else None
 
-        model_said: list[str] = []   # the model's words this turn, to check how the reply ended
         toolf = _ToolNameFilter()    # "web_search" is never said out loud (Nov 21, 01:47 call)
 
         def speak(text: str) -> str:
-            model_said.append(text)
             if greeting:
                 text = _fix_greeting(text)
             text = namef.feed(text) if namef else text
@@ -4001,28 +3789,19 @@ class Assistant(Agent):
 
         if mode is None and not claimed and not self._allowed and not called and _claim_state(held) == "yes":
             claimed = True   # a short reply that was only "Let me check."
-        late = (mode == "speech" and not claimed and not self._allowed and not called
-                and _ends_with_claim("".join(model_said)))
-        if late:
-            # "I'm glad you're enjoying this. Now, let's check the reviews..." (Nov 21, 00:51 call): the promise came
-            # last, after words already spoken, so the search runs now (without a second "let me look")
-            if out := speak_rest():
-                yield out
-            claimed = True
         if claimed:
             # the model said it was searching, but no search was offered or run (Nov 19 call: "Let me check... Ah, it
             # looks like I don't have the latest information"): run the search it promised, or say none was run
             q = _searchable(self._user_text, chat_ctx) if not _YES_ONLY.match(self._user_text.strip()) else None
             q = q or (_offer_topic(chat_ctx) or self._earlier_local(chat_ctx)
                       if _YES_ONLY.match(self._user_text.strip()) else None) \
-                or (_which_of_list(" ".join(self._recent_user[-2:]), self._last_query) if self._results else None)                 or _earlier_question(chat_ctx)
+                or _earlier_question(chat_ctx)
             if not q:
                 log.info("model claimed a lookup with nothing to search; said so instead")
                 yield "I haven't looked anything up yet. What would you like me to search for?"
                 return
             log.info("model claimed a lookup; searching for real: %r", q)
-            if not late:
-                yield _lookup_lead(q)
+            yield _lookup_lead(q)
             yield llm.ChatChunk(
                 id="othos-search",
                 delta=llm.ChoiceDelta(role="assistant", tool_calls=[llm.FunctionToolCall(
@@ -5196,6 +4975,47 @@ def _make_tts():
     )
 
 
+# "Calls come first" (Nov 21, The Smithy and Othos main, the user's OK): while a call is on, this file holds a fresh
+# timestamp; the workers hold their heavy local steps (a Sandbox run, checks, this PC's model) at step boundaries until
+# it's gone. The 10:56 call wrote at 0.7-4.5 tokens a second during a Sandbox run, against 5-6 with the workers idle.
+# A file older than CALL_ON_STALE_S counts as no call, so a crashed agent never holds the workers for long.
+CALL_ON_FILE = BASE_DIR / "state" / "call-on.json"
+CALL_ON_BEAT_S = 10
+CALL_ON_STALE_S = 60   # (read by worker_shared.call_on; kept here so both sides agree)
+
+
+def _call_on_write() -> None:
+    CALL_ON_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CALL_ON_FILE.with_name(CALL_ON_FILE.name + ".tmp")
+    tmp.write_text(json.dumps({"ts": time.time(), "pid": os.getpid(), "stale_after_s": CALL_ON_STALE_S}),
+                   encoding="utf-8")
+    os.replace(tmp, CALL_ON_FILE)          # whole or not at all: a reader never sees half a file
+
+
+def _call_on_clear() -> None:
+    """Removes the file if this process wrote it (another call's file is left alone)."""
+    try:
+        if json.loads(CALL_ON_FILE.read_text(encoding="utf-8")).get("pid") == os.getpid():
+            CALL_ON_FILE.unlink()
+            log.info("call-on flag cleared")
+    except (OSError, ValueError):
+        pass
+
+
+async def _call_on_heartbeat() -> None:
+    """Refreshes the call-on file every CALL_ON_BEAT_S seconds for as long as the call runs."""
+    first = True
+    while True:
+        try:
+            await asyncio.to_thread(_call_on_write)
+            if first:
+                log.info("call-on flag set (workers hold their heavy steps during the call)")
+                first = False
+        except OSError as e:
+            log.info("call-on flag not written: %s", type(e).__name__)
+        await asyncio.sleep(CALL_ON_BEAT_S)
+
+
 @server.rtc_session()
 async def entrypoint(ctx: JobContext):
     # Audio only: the user's camera video is fetched only for the moment Othos looks
@@ -5281,6 +5101,13 @@ async def entrypoint(ctx: JobContext):
     assistant._gaming = monitor
     weather_task = asyncio.create_task(_fetch_weather())  # runs while the call connects
     usage_task = asyncio.create_task(sources.tavily_usage())  # this month's Tavily credits (free check)
+    # "calls come first": the workers hold their heavy steps while this file is fresh (worker_shared.call_on)
+    call_beat = asyncio.create_task(_call_on_heartbeat())
+
+    async def end_call_on() -> None:
+        call_beat.cancel()
+        _call_on_clear()
+    ctx.add_shutdown_callback(end_call_on)
     await session.start(room=ctx.room, agent=assistant)
     monitor.start()
 

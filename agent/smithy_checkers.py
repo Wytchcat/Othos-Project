@@ -19,9 +19,13 @@ import re
 import shutil
 import subprocess
 import sys
+import logging
 import tempfile
 from pathlib import Path
 
+import worker_shared
+
+log = logging.getLogger("worker")
 _NO_WINDOW = 0x08000000                                  # CREATE_NO_WINDOW
 PER_FILE = 8                                             # problems kept per file and checker
 TIMEOUT = 180
@@ -51,6 +55,8 @@ def _javac() -> str | None:
 
 
 def _run(cmd: list[str], cwd: Path, **k) -> subprocess.CompletedProcess | None:
+    # a checker (ruff, pyright, ...) waits while a call is on (calls come first, Nov 21)
+    worker_shared.wait_while_call(f"the {Path(cmd[0]).stem} check", note=log.info)
     try:
         return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=TIMEOUT, creationflags=_NO_WINDOW if os.name == "nt" else 0, **k)
