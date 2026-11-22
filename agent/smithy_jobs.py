@@ -1100,6 +1100,169 @@ def _keep_unasked(plan: dict, parent: dict, change: str) -> None:
             plan.setdefault("kept_unplanned", []).append(f["path"])
 
 
+_FIX_HEADING = re.compile(r"(?i)\b(?:fix|fixes|changes)\b")
+_QUOTED_TEXT = re.compile(r'"[^"\n]*"|`[^`\n]*`')
+_SCOPE_STOP = set("about after also answer before check each file from give gives given have must never once only other "
+                  "over returns same such than that their them then there these they this used uses using well when "
+                  "where which with word words".split())
+
+
+def fix_points(change: str) -> list[dict]:
+    """The lettered fixes of a request: the (a), (b)... lines of a numbered item headed Fixes or Changes
+    ([{"item", "key", "text"}]); [] when a request has none, and its plan is then left as it was."""
+    out = []
+    for n, item in numbered_items(change).items():
+        if _FIX_HEADING.search(item.splitlines()[0]):
+            out += [{"item": n, "key": k, "text": v} for k, v in sub_points(item).items()]
+    return out
+
+
+def _scope_words(text: str) -> set[str]:
+    return {w.rstrip("s") for w in re.findall(r"[a-z]+", text.lower()) if len(w) >= 4 and w not in _SCOPE_STOP}
+
+
+def _about_file(rel: str, body: str, purpose: str) -> set[str]:
+    """The words a code file says it's about: its name, its purpose, its docstring's first paragraph, and its public
+    functions' names with their first lines."""
+    said = [PurePosixPath(rel).stem.replace("_", " "), purpose]
+    try:
+        tree = ast.parse(body)
+        said.append((ast.get_docstring(tree) or "").split("\n\n")[0])
+        for n in tree.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not n.name.startswith("_"):
+                said += [n.name.replace("_", " "), (ast.get_docstring(n) or "").strip().split("\n")[0]]
+    except SyntaxError:
+        pass
+    return _scope_words(" ".join(said))
+
+
+def files_for_fix(text: str, files: dict[str, str], purposes: dict[str, str], failing: set[str]) -> list[str]:
+    """The earlier version's files one fix needs, with no model; [] when that isn't clear:
+    - the files it names, and the one file defining a function it calls (name(...) outside quotes);
+    - a fix of the request's own tests: test_request.py and the test files holding the tests that failed before;
+    - else the code file that says it's about what the fix talks about (a word few files share counts more), or two
+      on a tie. Data files are only changed when named (task 71 put a find_terms entry in the glossary, unasked)."""
+    named = _names(text, [{"path": r} for r in files], stems=True)
+    if retest_sentences(text):
+        named |= {r for r, b in files.items()
+                  if _is_test(r) and (r == REQUEST_TESTS or failing & set(_func_nodes(b)))}
+    if named:
+        return sorted(named)
+    code = {r: b for r, b in files.items() if r.lower().endswith(".py") and not _is_test(r)}
+    bare = _QUOTED_TEXT.sub(" ", text)
+    for fn in re.findall(r"\b([a-z_][a-z0-9_]{2,})\(", bare):
+        homes = [r for r, b in code.items() if re.search(rf"(?m)^(?:async )?def {re.escape(fn)}\(", b)]
+        if len(homes) == 1:
+            named.add(homes[0])
+    if named:
+        return sorted(named)
+    about = {r: _about_file(r, b, purposes.get(r, "")) for r, b in code.items()}
+    want = _scope_words(bare)
+    df = collections.Counter(w for ws in about.values() for w in ws)
+    score = {r: sum(1 / df[w] for w in sorted(ws & want)) for r, ws in about.items()}
+    top = max(score.values(), default=0.0)
+    best = sorted(r for r, v in score.items() if top - v < 1e-9)
+    return best if top >= 1.0 and len(best) <= 2 else []
+
+
+def scope_to_fixes(plan: dict, parent: dict, change: str, failing: set[str]) -> str:
+    """A follow-up with lettered fixes changes only the files those fixes need: plan["fixes"] says which, and every
+    other file of the earlier version is "same" (copied, untouched). Returns what it did in words, "" when the
+    request has no lettered fixes. When any fix's files aren't clear, the plan stays as it was and that's said.
+    (Nov 21, task 71: the plan marked 15 of 16 files changed for three fixes; working code was rewritten, find_terms
+    stopped finding "syntax", and the budget went on files that didn't need it.)"""
+    points = fix_points(change)
+    if not points:
+        return ""
+    files = {}
+    for f in earlier_files(parent):
+        at = parent["folder"] / f["path"]
+        if at.is_file():
+            files[f["path"]] = at.read_text(encoding="utf-8-sig", errors="replace")
+    purposes = {f["path"]: f.get("purpose", "") for f in parent["plan"]["files"]}
+    for pt in points:
+        pt["files"] = files_for_fix(pt["text"], files, purposes, failing)
+        if not pt["files"]:
+            return (f"Which files fix ({pt['key']}) needs isn't clear from the request, so the plan's own list of "
+                    "files to change stands.")
+    listed = [{"path": r} for r in files]
+    left = _names(" ".join(_LEAVE.findall(change)), listed, stems=True)
+    need = ({r for pt in points for r in pt["files"]} | _names(change, listed, stems=True)) - left
+    for f in plan["files"]:
+        if f["path"] in files:
+            f["change"] = "changed" if f["path"] in need else "same"
+    plan["fixes"] = [{**pt, "files": [r for r in pt["files"] if r in need]} for pt in points]
+    return (f"Only the files the fixes need change ({len(need)} of {len(files)}): "
+            + "; ".join(f"({pt['key']}) {', '.join(pt['files']) or 'none'}" for pt in plan["fixes"])
+            + ". The rest are copied as they are.")
+
+
+def fix_request(change: str, fix: dict) -> str:
+    """The request as one fix's edit sees it: the items that aren't lists of fixes (the rule, the checks), and that
+    one fix."""
+    fixed = {pt["item"] for pt in fix_points(change)}
+    rest = [t for n, t in numbered_items(change).items() if n not in fixed]
+    return "\n\n".join(rest + [f"Make only this fix now, nothing else:\n({fix['key']}) {fix['text']}"])
+
+
+def near_files(rel: str, files: list[str], written: dict[str, str]) -> dict[str, str]:
+    """What one fix's edit is shown: the fix's files and the files `rel` imports, not the whole project."""
+    mods = set()
+    try:
+        for n in ast.walk(ast.parse(written.get(rel, ""))):
+            if isinstance(n, ast.ImportFrom) and n.module:
+                mods.add(n.module)
+            elif isinstance(n, ast.Import):
+                mods.update(a.name for a in n.names)
+    except SyntaxError:
+        pass
+    return {r: b for r, b in written.items() if r != rel and (
+        r in files or r.lower().endswith(".py") and r[:-3].replace("/", ".") in mods)}
+
+
+def build_by_fix(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path, written: dict[str, str],
+                 budget: int, saved: Path) -> list[str]:
+    """The lettered fixes made one at a time, each only in its own files; returns the notes. test_request.py isn't
+    edited here: it has its own guarded correction step. A test file's edit is kept only if it weakens nothing. Out
+    of tokens: stops with the files kept, never this PC's model. What's done is saved, so a pause carries on."""
+    change = p.get("change", "")
+    state = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {"done": [], "notes": []}
+    first = str(p.get("request", "")).split("\n\nNew version")[0]     # without the whole change: one fix at a time
+    try:
+        with worker_shared.no_local_after_limit(bool(ctx.cfg.get("stop_at_cloud_limit", True))):
+            for fx in plan.get("fixes") or []:
+                for rel in fx["files"]:
+                    tag = f"{fx['item']}{fx['key']}:{rel}"
+                    if tag in state["done"] or rel == REQUEST_TESTS or rel not in written:
+                        continue
+                    steps.info("Fix (%s), only in %s.", fx["key"], rel)
+                    old = written[rel]
+                    msgs = _edit_messages({**p, "request": first, "change": fix_request(change, fx)}, desc, plan, rel,
+                                          near_files(rel, fx["files"], written), old,
+                                          f"Make only fix ({fx['key']}) in {rel}", budget)
+                    body, note = _edit_file(ctx, job_id, msgs, rel, old, others=written)
+                    why = _breaks(rel, old, body)
+                    if not why and body != old and _is_test(rel):
+                        try:
+                            fewer = _assert_count(body) < _assert_count(old)
+                        except SyntaxError:
+                            fewer = False
+                        why = ("it takes out an assertion" if fewer else
+                               added_skips(old, body) or "; ".join(weakened_tests(old, body)))
+                    if why:
+                        note = f"`{rel}`: its edit wasn't kept ({why}); left for the checks"
+                    elif body != old:
+                        inside(folder, rel).write_text(body, encoding="utf-8")
+                        written[rel] = body
+                    state["notes"].append(f"fix ({fx['key']}): {note}")
+                    state["done"].append(tag)
+                    saved.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except (BudgetOut, TooLongForLocal) as e:
+        steps.info("The fixes stopped here, with the files kept: %s.", e)
+        return state["notes"] + [f"**the fixes stopped early ({e}); the files so far are kept**"]
+    return state["notes"]
+
+
 def parse_plan(text: str, max_files: int) -> tuple[str, str, dict]:
     """(spoken summary, description, plan) from the planning answer. Raises ValueError."""
     summary, full = split_result(text)
@@ -1777,6 +1940,7 @@ def _cs_errors(folder: Path, rels: list[str], target: str = "library", refs=()) 
         all_refs = list(dict.fromkeys([r.lower() for r in _CSC_REFS] + [r.lower() for r in refs]))
         args = [str(csc), "/nologo", "/target:" + target, "/out:" + str(Path(tmp) / out_name)] + \
                ["/r:" + r for r in all_refs] + [str(folder / r) for r in rels]
+        worker_shared.wait_while_call("the C# compile check", note=log.info)    # calls come first (Nov 21)
         try:
             out = subprocess.run(args, capture_output=True, text=True, timeout=120, cwd=tmp,
                                  creationflags=_NO_WINDOW).stdout
@@ -1966,6 +2130,7 @@ _PS_PARSE = ("$ErrorActionPreference = 'SilentlyContinue'\n"
 def _ps_errors(folder: Path, rels: list[str]) -> list[str] | None:
     """Parse errors in the build's PowerShell files (Windows PowerShell 5.1's own parser; nothing is run)."""
     paths = {str((folder / r).resolve()): r for r in rels}
+    worker_shared.wait_while_call("the PowerShell parse check", note=log.info)  # calls come first (Nov 21)
     try:
         out = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
@@ -3455,6 +3620,83 @@ def replace_funcs(text: str, funcs: dict[str, str], imports: list[str] = ()) -> 
     return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
 
 
+def imports_needed(text: str, funcs: dict[str, str], imports: list[str]) -> list[str]:
+    """The names the corrected tests use that the file doesn't have yet, one import each. A repeated name is a build
+    problem (F811): "from m import f" under a file's "from m import f, g" sank every correction of the batch."""
+    have: set[str] = set()
+    todo = list(ast.parse(text).body)
+    while todo:                                         # the module's own names, also inside try/if
+        n = todo.pop()
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            have.update((a.asname or a.name).split(".")[0] for a in n.names)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            have.add(n.name)
+        elif isinstance(n, ast.Assign):
+            have.update(t.id for t in n.targets if isinstance(t, ast.Name))
+        else:
+            todo += [c for c in ast.iter_child_nodes(n) if isinstance(c, (ast.stmt, ast.excepthandler))]
+    used = {n.id for src in funcs.values() for n in ast.walk(ast.parse(src)) if isinstance(n, ast.Name)}
+    out = []
+    for line in imports:
+        for n in ast.parse(line).body:
+            if not isinstance(n, (ast.Import, ast.ImportFrom)):
+                continue
+            for a in n.names:
+                bound = (a.asname or a.name).split(".")[0]
+                if bound in used and bound not in have:
+                    one = (ast.Import(names=[a]) if isinstance(n, ast.Import)
+                           else ast.ImportFrom(module=n.module, names=[a], level=n.level))
+                    out.append(ast.unparse(one))
+                    have.add(bound)
+    return out
+
+
+def keep_good_corrections(before: str, funcs: dict[str, str], imports: list[str],
+                          problems_of) -> tuple[str, list[str], list[str]]:
+    """(the test file, the tests corrected, why each other wasn't). Each correction stands or falls on its own: kept
+    unless it takes out an assertion, adds a skip, checks less, or adds a build problem. All at once when that adds
+    none, else one by one (Nov 21, task 71: 13 corrections were refused whole for build problems some of them had)."""
+    nodes = _func_nodes(before)
+    good, refused = {}, []
+    for name, src in funcs.items():
+        if name not in nodes:
+            continue
+        old = textwrap.dedent(ast.get_source_segment(before, nodes[name]) or "")
+        try:
+            why = ("it takes out an assertion" if _assert_count(old) > _assert_count(src) else added_skips(old, src))
+            if not why and weakened_tests(before, replace_funcs(before, {name: src}, imports_needed(before, {name: src},
+                                                                                                    imports))):
+                why = "it checks less than before"
+        except SyntaxError:
+            why = "it doesn't parse"
+        if why:
+            refused.append(f"{name} ({why})")
+        else:
+            good[name] = src
+    if not good:
+        return before, [], refused
+
+    def with_these(some: dict[str, str]) -> str:
+        return replace_funcs(before, some, imports_needed(before, some, imports))
+
+    def kinds(found: list[str]) -> set[str]:
+        return {re.sub(r"line \d+", "", x) for x in found}
+
+    base = problems_of(before)
+    whole = with_these(good)
+    if len(problems_of(whole)) <= len(base):
+        return whole, sorted(good), refused
+    kept: dict[str, str] = {}
+    for name in sorted(good):
+        found = problems_of(with_these({**kept, name: good[name]}))
+        if len(found) <= len(base):
+            kept[name] = good[name]
+        else:
+            first = sorted(kinds(found) - kinds(base))[:1] or found[-1:]
+            refused.append(f"{name} (it adds a build problem: {first[0][:140]})")
+    return (with_these(kept) if kept else before), sorted(kept), refused
+
+
 def _correct_tests_messages(request: str, said: list[str], tests_src: str, written: dict[str, str]) -> list[dict]:
     code = "\n\n".join(f"--- {r} (outline) ---\n{outline(r, written[r])}" for r in sorted(written)
                        if r.endswith(".py") and not _is_test(r))
@@ -4108,38 +4350,15 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                         reply = ""
                         steps.info("The request's own tests weren't corrected: %s.", e)
                     funcs, imports = corrected_funcs(reply, set(todo))
-                    kept_c, refused_c = {}, []
-                    for n, fsrc in funcs.items():            # each one under the guards that never weaken a test
-                        old_f = textwrap.dedent(ast.get_source_segment(before, nodes[n]) or "")
-                        try:
-                            fewer = _assert_count(old_f) > _assert_count(fsrc)
-                        except SyntaxError:
-                            fewer = True
-                        why = "it takes out an assertion" if fewer else added_skips(old_f, fsrc)
-                        if why:
-                            refused_c.append(f"{n} ({why})")
-                        else:
-                            kept_c[n] = fsrc
-                    after = before
-                    if kept_c:
-                        try:
-                            after = replace_funcs(before, kept_c, imports)
-                            ast.parse(after)
-                            weaker = {w.split(":")[0].split()[0] for w in weakened_tests(before, after)}
-                            if weaker & set(kept_c):             # checks less than before: that one stays as it was
-                                refused_c += [f"{n} (it checks less than before)" for n in sorted(weaker & set(kept_c))]
-                                kept_c = {n: s for n, s in kept_c.items() if n not in weaker}
-                                after = replace_funcs(before, kept_c, imports) if kept_c else before
-                            problems_before = len(_own_problems(REQUEST_TESTS))
-                            target.write_text(after, encoding="utf-8")
-                            if len(_own_problems(REQUEST_TESTS)) > problems_before:   # calls the code wrongly
-                                refused_c.append("all of them (they add build problems)")
-                                kept_c, after = {}, before
-                                target.write_text(before, encoding="utf-8")
-                        except SyntaxError:
-                            refused_c.append("all of them (the file didn't parse)")
-                            kept_c, after = {}, before
-                            target.write_text(before, encoding="utf-8")
+                    def problems_of(text: str) -> list[str]:
+                        target.write_text(text, encoding="utf-8")
+                        return _own_problems(REQUEST_TESTS)
+
+                    try:
+                        after, kept_c, refused_c = keep_good_corrections(before, funcs, imports, problems_of)
+                    except SyntaxError:
+                        after, kept_c, refused_c = before, [], ["all of them (the file didn't parse)"]
+                    target.write_text(after, encoding="utf-8")
                     written[REQUEST_TESTS] = after
                     if kept_c:
                         notes.append(f"`{REQUEST_TESTS}`: corrected {', '.join(sorted(kept_c))} once, before the fix "
@@ -4292,6 +4511,9 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                     i = low.find(p.name.lower())
                     return i if i >= 0 else low.find(p.stem.lower())
                 return sorted(found, key=at)[:3]
+        scoped = [r for fx in (plan or {}).get("fixes") or [] if fx.get("item") == n for r in fx["files"] if r in pick]
+        if scoped:                                      # no file named: the files that item's fixes need (Nov 21)
+            return list(dict.fromkeys(scoped))[:3]
         return [max(pick, key=lambda r: len(written[r]))] if pick else []
 
     if use_list:
@@ -5727,6 +5949,11 @@ def run_build(ctx, p: dict):
         if parent:
             plan["name"] = parent["plan"].get("name") or plan["name"]
             _keep_unasked(plan, parent, p.get("change", ""))
+            scoped = scope_to_fixes(plan, parent, p.get("change", ""),
+                                    parent_failing(results, int(p["parent_id"])) or set())
+            if scoped:
+                steps.info("%s", scoped)
+                desc += "\n\n**Files to change:** " + scoped
             if plan.get("kept_unplanned"):
                 steps.info("The plan left out %s; nothing asks for %s to go, so %s kept as %s.",
                            ", ".join(plan["kept_unplanned"]), "them" if len(plan["kept_unplanned"]) > 1 else "it",
@@ -5763,7 +5990,8 @@ def run_build(ctx, p: dict):
     stage_size = max(1, int(ctx.cfg.get("build_stage_items", 3)))
     all_items = numbered_items(p.get("change", "")) if parent else {}
     staged = [f["path"] for f in plan["files"]
-              if len(all_items) > stage_size and f.get("change") != "same" and (parent["folder"] / f["path"]).exists()
+              if len(all_items) > stage_size and not plan.get("fixes") and f.get("change") != "same"
+              and (parent["folder"] / f["path"]).exists()
               and len(inside(parent["folder"], f["path"]).read_text(encoding="utf-8", errors="replace")) >= edit_min]
     n = len(plan["files"])
     # the earlier version's Python files: what a build edit may not take away is looked for there too, since the
@@ -5790,7 +6018,7 @@ def run_build(ctx, p: dict):
             shutil.copyfile(old_path, target)
             written[rel] = target.read_text(encoding="utf-8", errors="replace")
             continue
-        if rel in staged:                                             # the stages below change it
+        if rel in staged or plan.get("fixes") and old_path is not None:       # the stages, or the fixes, change it
             shutil.copyfile(old_path, target)
             written[rel] = target.read_text(encoding="utf-8", errors="replace")
             continue
@@ -5882,6 +6110,11 @@ def run_build(ctx, p: dict):
             stage_path.write_text(json.dumps({"done": s + 1, "notes": stage_notes}, indent=2), encoding="utf-8")
         steps.info("All %d stages done; checking the whole version.", len(chunks))
 
+    if plan.get("fixes"):                               # 2c. one lettered fix at a time, each in its own files
+        ctx.step(0.50, 0.86)
+        edit_notes += build_by_fix(ctx, job_id, p, desc, plan, folder, written, budget,
+                                   results / f"{job_id:05d}-fixes.json")
+
     # 3. the checks: keep fixing until it checks clean (kept, so a paused build doesn't check again)
     check_path = results / f"{job_id:05d}-check.json"
     readme = inside(folder, "README.md")
@@ -5898,69 +6131,74 @@ def run_build(ctx, p: dict):
                               encoding="utf-8")
 
     # 4. the README, last, told what's true
-    if not readme.exists():
-        ctx.step(0.90, 0.95)
-        old_readme = parent["readme"] if parent else ""
-        text = None
-        if len(old_readme) >= edit_min:
-            # a new version: the earlier README edited, not written again (Nov 13, installer v10: the
-            # code came back exactly right by edits, the rewritten README described another program)
+    # out of tokens here too: a plain list, never this PC's model (tasks 70 and 71: the README step was outside
+    # the guard the checks had, and went to the 3B model for 24 and 18 minutes; Nov 21)
+    with worker_shared.no_local_after_limit(bool(ctx.cfg.get("stop_at_cloud_limit", True))):
+        if not readme.exists():
+            ctx.step(0.90, 0.95)
+            old_readme = parent["readme"] if parent else ""
+            text = None
+            if len(old_readme) >= edit_min:
+                # a new version: the earlier README edited, not written again (Nov 13, installer v10: the
+                # code came back exactly right by edits, the rewritten README described another program)
+                try:
+                    text, note = _edit_file(ctx, job_id, _edit_messages(
+                        p, desc, plan, "README.md", written, old_readme,
+                        "Change README.md so it describes this version: what the change wanted alters, and anything "
+                        "in it that the files written for this version show is wrong. Describe only what the files "
+                        "really do" + (f".\n\nWhat's checked to be true now:\n{truth}\n\nThe README must agree with "
+                                       "this" if truth else ""), cap=budget), "README.md", old_readme, none_ok=False)
+                    edit_notes.append(note)
+                except (BudgetOut, TooLongForLocal) as e:
+                    log.info("build %d: README edits stopped by a limit (%s)", job_id, e)
+                except ValueError as e:                     # no usable edits: write it whole, as before
+                    log.info("build %d: README edits not usable (%s); writing it whole", job_id, e)
+                    steps.info("No usable README edits came back; writing it whole instead.")
+            if text is None:
+                steps.info("Writing the README.")
+                try:
+                    text = _strip_outer_fence(ctx.chat(_readme_messages(p, desc, plan, written, truth), 1500), True)
+                except (BudgetOut, TooLongForLocal) as e:     # a limit: a plain README from what's known, no model
+                    left = left + ["the README is a plain list (" + str(e).split(";")[0] + ")"]
+                    text = (f"# {name.replace('-', ' ')}\n\n{summary}\n\n## Files\n\n"
+                            + "\n".join(f"- `{f['path']}`: {f.get('purpose', '')}" for f in plan["files"])
+                            + f"\n\n## What's checked\n\n{truth or 'Nothing could be checked.'}\n\n"
+                              "Written without a model, because a limit was reached: " + str(e) + ".\n")
+            readme.write_text(text, encoding="utf-8")
+        # 5. the request's README changes, checked against the README as written; what's missing gets one round of
+        # edits, then is checked again, and anything still missing keeps the build NOT COMPLETE (Nov 18, task 60)
+        r_items = readme_items(p)
+        if r_items:
+            now = readme.read_text(encoding="utf-8", errors="replace")
             try:
-                text, note = _edit_file(ctx, job_id, _edit_messages(
-                    p, desc, plan, "README.md", written, old_readme,
-                    "Change README.md so it describes this version: what the change wanted alters, and anything "
-                    "in it that the files written for this version show is wrong. Describe only what the files "
-                    "really do" + (f".\n\nWhat's checked to be true now:\n{truth}\n\nThe README must agree with "
-                                   "this" if truth else ""), cap=budget), "README.md", old_readme, none_ok=False)
-                edit_notes.append(note)
-            except ValueError as e:                     # no usable edits: write it whole, as before
-                log.info("build %d: README edits not usable (%s); writing it whole", job_id, e)
-                steps.info("No usable README edits came back; writing it whole instead.")
-        if text is None:
-            steps.info("Writing the README.")
-            try:
-                text = _strip_outer_fence(ctx.chat(_readme_messages(p, desc, plan, written, truth), 1500), True)
-            except (BudgetOut, TooLongForLocal) as e:     # a limit: a plain README from what's known, no model
-                left = left + ["the README is a plain list (" + str(e).split(";")[0] + ")"]
-                text = (f"# {name.replace('-', ' ')}\n\n{summary}\n\n## Files\n\n"
-                        + "\n".join(f"- `{f['path']}`: {f.get('purpose', '')}" for f in plan["files"])
-                        + f"\n\n## What's checked\n\n{truth or 'Nothing could be checked.'}\n\n"
-                          "Written without a model, because a limit was reached: " + str(e) + ".\n")
-        readme.write_text(text, encoding="utf-8")
-    # 5. the request's README changes, checked against the README as written; what's missing gets one round of
-    # edits, then is checked again, and anything still missing keeps the build NOT COMPLETE (Nov 18, task 60)
-    r_items = readme_items(p)
-    if r_items:
-        now = readme.read_text(encoding="utf-8", errors="replace")
-        try:
-            r_ticks = readme_check(ctx, r_items, now)
-            missing = {n: why for n, (s, why) in r_ticks.items() if s != "DONE"}
-            if missing:
-                steps.info("README changes not made yet: %s; one round of edits for them.",
-                           ", ".join(map(str, missing)))
-                body, note = _edit_file(ctx, job_id, _edit_messages(
-                    p, desc, plan, "README.md", written, now,
-                    "Make these README changes the request asks for, which aren't in README.md yet:\n"
-                    + "\n".join(f"- change {n}: {why}" for n, why in missing.items())
-                    + "\n\nThe changes, as asked:\n\n" + "\n\n".join(r_items[n] for n in missing)
-                    + "\n\nStart each FIND with a whole line of README.md's own text (a heading or a sentence), never "
-                      "a ``` fence, a table border or a one-word line: a FIND that short is refused. To add a new "
-                      "section, FIND the heading it goes after (or the last line of that section) and REPLACE it "
-                      "with that same text followed by the new section", cap=budget), "README.md", now)
-                edit_notes.append(note)
-                if body != now:
-                    readme.write_text(body, encoding="utf-8")
-                    r_ticks = readme_check(ctx, r_items, body)
-        except (BudgetOut, TooLongForLocal) as e:
-            r_ticks = {}
-            left = left + ["the README changes weren't checked (" + str(e).split(";")[0] + ")"]
-        if r_ticks:
-            bad = [n for n, (s, _) in r_ticks.items() if s != "DONE"]
-            check_notes = check_notes + [
-                "**README changes asked:** " + "; ".join(f"{n}: {s}" + (f" - {why}" if why else "")
-                                                       for n, (s, why) in r_ticks.items())]
-            if bad:
-                left = left + [f"README change{'s' if len(bad) != 1 else ''} {', '.join(map(str, bad))} not done"]
+                r_ticks = readme_check(ctx, r_items, now)
+                missing = {n: why for n, (s, why) in r_ticks.items() if s != "DONE"}
+                if missing:
+                    steps.info("README changes not made yet: %s; one round of edits for them.",
+                               ", ".join(map(str, missing)))
+                    body, note = _edit_file(ctx, job_id, _edit_messages(
+                        p, desc, plan, "README.md", written, now,
+                        "Make these README changes the request asks for, which aren't in README.md yet:\n"
+                        + "\n".join(f"- change {n}: {why}" for n, why in missing.items())
+                        + "\n\nThe changes, as asked:\n\n" + "\n\n".join(r_items[n] for n in missing)
+                        + "\n\nStart each FIND with a whole line of README.md's own text (a heading or a sentence), never "
+                          "a ``` fence, a table border or a one-word line: a FIND that short is refused. To add a new "
+                          "section, FIND the heading it goes after (or the last line of that section) and REPLACE it "
+                          "with that same text followed by the new section", cap=budget), "README.md", now)
+                    edit_notes.append(note)
+                    if body != now:
+                        readme.write_text(body, encoding="utf-8")
+                        r_ticks = readme_check(ctx, r_items, body)
+            except (BudgetOut, TooLongForLocal) as e:
+                r_ticks = {}
+                left = left + ["the README changes weren't checked (" + str(e).split(";")[0] + ")"]
+            if r_ticks:
+                bad = [n for n, (s, _) in r_ticks.items() if s != "DONE"]
+                check_notes = check_notes + [
+                    "**README changes asked:** " + "; ".join(f"{n}: {s}" + (f" - {why}" if why else "")
+                                                           for n, (s, why) in r_ticks.items())]
+                if bad:
+                    left = left + [f"README change{'s' if len(bad) != 1 else ''} {', '.join(map(str, bad))} not done"]
     check_notes = _final_tokens(job_id, check_notes)    # the README and its check were the last model calls
 
     files = sorted(written) + ["README.md"]

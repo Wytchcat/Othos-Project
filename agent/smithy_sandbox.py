@@ -26,6 +26,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+import worker_shared
+
 log = logging.getLogger("worker")
 steps = logging.getLogger("worker.step")
 _NO_WINDOW = 0x08000000
@@ -192,6 +194,8 @@ def run_tests(job_id: int, folder: Path, rels: list[str], cfg: dict, results_dir
         return {"status": "off", "tests": {}, "output": {}, "why": "Sandbox test runs are off (sandbox_tests)"}
     if not tests:
         return {"status": "off", "tests": {}, "output": {}, "why": "the build has no test files"}
+    # a Sandbox is a whole virtual machine: never started while a call is on (calls come first, Nov 21)
+    worker_shared.wait_while_call("the Sandbox test run", note=log.info, should_stop=should_stop)
     started_file = results_dir / "sandbox-runs" / "started.json"
     if running():
         _stop_leftovers(started_file)

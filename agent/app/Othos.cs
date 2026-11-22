@@ -233,8 +233,13 @@ class MainForm : Form
         bool speedDue = SpeedTestDue();
         int extra = speedDue ? 26 : 0;   // room for the reminder row
         btnY += extra;
-        ClientSize = new Size(448, 256 + extra);
-        WindowFit.Apply(this, new Size(448, 256 + extra));   // sizable; the contents below are anchored
+#if PRIVATEKIT
+        int linkRow = 30;   // room under the buttons for "Install on another PC..." (the owner's private build only)
+#else
+        int linkRow = 0;
+#endif
+        ClientSize = new Size(448, 256 + extra + linkRow);
+        WindowFit.Apply(this, new Size(448, 256 + extra + linkRow));   // sizable; the contents below are anchored
         BackColor = Bg;
         ForeColor = Ink;
         Font = new Font("Segoe UI", 10f);
@@ -303,6 +308,22 @@ class MainForm : Form
         var stop = MakeButton("Stop " + OthosApp.Name, 298);
         stop.Click += (s, e) => Close();
         buttons = new[] { open, game, stop };
+
+#if PRIVATEKIT
+        // the private install for another PC of the owner's (make-private-kit.ps1; InstallKit.cs). Compiled in only when
+        // InstallKit.cs is there (build-othos-app.ps1), and it is left out of the public copy.
+        if (File.Exists(Path.Combine(OthosApp.AgentDir, "make-private-kit.ps1")))
+        {
+            var kit = new LinkLabel();
+            kit.Text = "Install on another PC...";
+            kit.LinkColor = Gold;
+            kit.ActiveLinkColor = Green;
+            kit.SetBounds(20, btnY + 44, 200, 22);
+            kit.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            kit.LinkClicked += (s, e) => InstallKitForm.ShowFor(this);
+            Controls.Add(kit);
+        }
+#endif
 
         timer.Interval = 3000;
         timer.Tick += (s, e) => Refresh_();

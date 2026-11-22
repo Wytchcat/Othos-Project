@@ -870,6 +870,23 @@ def _to_midnight() -> float:
     return max(60.0, 24 * 3600 - (t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec))
 
 
+def _to_utc_midnight(now: float | None = None) -> float:
+    """Seconds until the next midnight UTC, when providers such as Cerebras and Cloudflare start a new day."""
+    t = time.time() if now is None else now
+    return max(60.0, 86400 - (t % 86400))
+
+
+def rest_after(e: Exception, fails: int, now: float | None = None) -> float:
+    """How long a provider rests after saying no, the `fails`-th time in this task: 10, 20, 40 minutes... but never past
+    midnight here (today's usage is forgotten then). A refusal that says its own DAY is used up ("Tokens per day limit
+    exceeded") rests only until its own reset, midnight UTC, when that comes first (Nov 21: Cerebras's second key was
+    held out until midnight here, though Cerebras's day reset at 4 PM PST, so task 71 found no cloud model at 4:05)."""
+    cap = max(_to_midnight(), 60.0)
+    if isinstance(e, Refused) and _why_short(e) == "its day is used up":
+        return min(_to_utc_midnight(now), cap)
+    return min(_rest_for(e) * 2 ** (max(fails, 1) - 1), cap)
+
+
 def _rest_for(e: Exception) -> float:
     """How long to leave a provider alone after it said no."""
     if isinstance(e, Refused):
@@ -1207,7 +1224,7 @@ class Chain:
                                    spoken)
                         break
                     self.fails[name] = self.fails.get(name, 0) + 1     # 10, 20, 40 minutes... up to midnight
-                    _mark_out(name, min(_rest_for(e) * 2 ** (self.fails[name] - 1), max(_to_midnight(), 60.0)))
+                    _mark_out(name, rest_after(e, self.fails[name]))   # a day limit: its own reset (UTC midnight)
                     log.warning("switching: %s can't take this step (%s); trying the next", spoken, str(e)[:160])
                     self.why_not[spoken] = _why_short(e)
                     steps.info("%s can't take this step; trying the next provider.", spoken)

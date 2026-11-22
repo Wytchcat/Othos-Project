@@ -112,6 +112,7 @@ class OllamaBackend:
         _set_priority(self.own, low)   # only its own Ollama: the shared one also serves voice Othos
 
     def chat(self, model: str, messages: list[dict], threads: int, max_tokens: int, should_stop) -> str:
+        worker_shared.wait_while_call("this PC's model", note=log.info, should_stop=should_stop)  # calls first
         body = {"model": model, "messages": messages, "stream": True,
                 "keep_alive": self.cfg.get("keep_alive", "10m"),
                 "options": {"num_gpu": 0, "num_thread": threads,
@@ -208,6 +209,8 @@ class LlamaServerBackend:
         _set_priority(self.proc, low)
 
     def chat(self, model: str, messages: list[dict], threads: int, max_tokens: int, should_stop) -> str:
+        # this PC's model isn't started or asked while a call is on (calls come first, Nov 21)
+        worker_shared.wait_while_call("this PC's model", note=log.info, should_stop=should_stop)
         self._ensure(model, threads)
         body = {"model": model, "messages": messages, "stream": True, "max_tokens": max_tokens}
         schema = worker_shared.ANSWER_SCHEMA.get()

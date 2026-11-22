@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Smithy: results and keep or discard</title>
+<meta name="description" content="How to read The Smithy's results, check its progress, and keep or discard a task.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="layout">
+<nav class="site" aria-label="Guide">
+  <div class="brand">Othos</div><div class="sub">The user guide</div>
+  <ol>
+    <li><a href="index.html">Start here</a></li>
+    <li><a href="install.html">Install</a></li>
+    <li><a href="first-call.html">Your first call</a></li>
+    <li><a href="make-it-yours.html">Make it yours</a></li>
+    <li><a href="everyday.html">Everyday use</a></li>
+    <li><a href="smithy.html" aria-current="page">The Smithy</a></li>
+    <li><a href="privacy.html">Privacy</a></li>
+    <li><a href="advanced.html">Advanced</a></li>
+    <li><a href="troubleshooting.html">Fixing problems</a></li>
+    <li><a href="words.html">Words explained</a></li>
+    <li><a href="about.html">About this guide</a></li>
+  </ol>
+</nav>
+<main>
+<h1>The Smithy: results and keep or discard</h1>
+<p class="lead">When The Smithy finishes a task, the result waits for you to read. Nothing is applied until you copy it yourself.</p>
+
+<h2>Where the results are</h2>
+<p>Results are saved in <code>agent\drafts\smithy\</code>. Othos tells you when one is ready, for example "Smithy task 3 is ready".</p>
+
+<h2>What you can say</h2>
+<div class="table-wrap"><table>
+  <tr><th>You say</th><th>What happens</th></tr>
+  <tr><td>"What's the Smithy working on?"</td><td>Tells you the progress.</td></tr>
+  <tr><td>"Read me Smithy task 3"</td><td>Reads the summary aloud.</td></tr>
+  <tr><td>"Show me Smithy task 3"</td><td>Opens the result for you to read.</td></tr>
+  <tr><td>"Keep Smithy task 3" / "discard Smithy task 3"</td><td>Marks the result. Othos asks you to say yes or no first.</td></tr>
+  <tr><td>"Read me the Smithy log" / "show me the Smithy log"</td><td>The work log, one line per task.</td></tr>
+</table></div>
+<p>If you have only one task with that number, "task 3" is enough. If more than one worker has a task 3, Othos asks which one you mean.</p>
+
+<h2>Keep or discard</h2>
+<p>When you say "keep" or "discard", Othos asks you to say yes or no. Only a clear <strong>yes</strong> in your own words marks the result. Anything else leaves it as it is.</p>
+<p>Keeping a result only marks it. It does not copy the result into your project, run it, or install it.</p>
+
+<h2>What the kinds of task are</h2>
+<ul>
+  <li><strong>Review:</strong> reads a code file and lists bugs and risks.</li>
+  <li><strong>Fix:</strong> drafts a change as a "diff" (a list of changes). It is never applied.</li>
+  <li><strong>Script:</strong> writes a script. It is saved, never run.</li>
+  <li><strong>Joomla:</strong> drafts changes to a Joomla website template.</li>
+  <li><strong>Build:</strong> makes a small project from scratch, in its own folder under <code>agent\drafts\smithy\</code>.</li>
+  <li><strong>Follow-up:</strong> asks a question about an earlier result, or asks for a new version of a build.</li>
+</ul>
+
+<div class="note"><p><strong>Keep the result, then copy it yourself.</strong> The Smithy never changes your files for you. Open the result, read it, and make the change in your own project.</p></div>
+
+<div class="pager"><a href="smithy.html">← The Smithy</a><a href="smithy-safety.html">Next: What it may read →</a></div>
+<footer>This guide works offline: open <code>index.html</code> from the folder it came in. It loads nothing from the internet.</footer>
+</main>
+</div>
+</body>
+</html>

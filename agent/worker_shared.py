@@ -235,6 +235,49 @@ def game_mode(cfg: dict, gcfg: gaming.Config) -> tuple[str, dict, str]:
     return s.get("action", "pause"), s, f"{why} ({profile})"
 
 
+# ---------------------------------------------------------------- calls come first
+# voice Othos writes state\call-on.json ({"ts": ...}) every few seconds while a call is on and removes it after; the
+# workers hold their heavy local steps (a Sandbox run, the local checks, this PC's model) at step boundaries until it
+# ends. Cloud steps carry on. A stale file (no refresh for CALL_FRESH s, say after a crash) counts as no call, so a
+# dead agent never holds the workers. (Nov 21: in the 10:56 call the slowest reply, 0.7 tokens/s written, came during
+# The Smithy's Sandbox run 10:57-11:00; the user's OK, with Othos main writing the flag)
+CALL_FLAG = STATE_DIR / "call-on.json"
+CALL_FRESH = 60
+
+
+def call_on(path: Path | None = None, now: float | None = None) -> bool:
+    """True while a call is on: the flag file exists and was refreshed within its own "stale_after_s" seconds (the
+    agent writes it; CALL_FRESH when it's missing), so the writer and the readers can't drift apart."""
+    try:
+        d = json.loads((path or CALL_FLAG).read_text(encoding="utf-8"))
+        ts = float(d.get("ts") or 0)
+        fresh = float(d.get("stale_after_s") or CALL_FRESH)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return 0 <= (time.time() if now is None else now) - ts <= fresh
+
+
+def wait_while_call(what: str, note=None, should_stop=None, poll: float = 5.0, most: float = 3600.0,
+                    path: Path | None = None) -> float:
+    """At a step boundary, before a heavy local step (`what`, in words): wait while a call is on, at most `most`
+    seconds; returns how long it waited (0.0 when no call). `note(text)` says so when it starts and ends;
+    `should_stop(0)` is called while waiting, so a cancelled task stops at once. Never interrupts a step already going."""
+    if not call_on(path):
+        return 0.0
+    if note:
+        note(f"Holding {what} until your call ends (calls come first).")
+    start = time.monotonic()
+    while call_on(path) and time.monotonic() - start < most:
+        if should_stop:
+            should_stop(0)
+        time.sleep(poll)
+    waited = time.monotonic() - start
+    if note:
+        note(f"{'The call ended' if not call_on(path) else 'Still on a call after the longest hold'}; carrying on "
+             f"with {what} (held {round(waited)} s).")
+    return waited
+
+
 # ---------------------------------------------------------------- taking turns on the CPU
 def _alive(pid) -> bool:
     try:
