@@ -600,7 +600,7 @@ def pick(cfg: dict, raw_params: dict, task_type: str, local=None):
                 except ProviderCapOut as e:            # its day is used: kept, out until midnight, so a long
                     log.info("switch order: %s out until midnight (%s)", n, e)    # task gets it back then
                     b, m = pick(cfg, {**params, "cap_later": True}, task_type)    # (Nov 16, task 56 ran past
-                    _mark_out(n, _to_midnight())                                  # midnight without Cerebras)
+                    _mark_out(n, _to_day_end(n))                                  # midnight without Cerebras)
                 links.append((n, PROVIDERS[n].spoken, b, m))
             except ValueError as e:
                 log.info("switch order: %s skipped (%s)", n, e)
@@ -643,12 +643,43 @@ def _usage() -> dict:
         return {}
 
 
+# providers whose day (and free daily allowance) starts at midnight UTC, 4 PM PST, not midnight here. The Smithy's own
+# max_tokens_per_day counts each on its own day (Nov 22: Cerebras's day restarted at 4 PM, but our count, kept on the
+# day here, held the first key out until midnight)
+_UTC_DAY = {"cerebras", "cloudflare"}
+
+
+def _provider_day(name: str, now: float | None = None) -> str:
+    """The day a provider's count belongs to: its own (UTC for Cerebras and Cloudflare), else the day here."""
+    t = time.time() if now is None else now
+    if _family(name) in _UTC_DAY:
+        return time.strftime("%Y-%m-%d", time.gmtime(t))
+    return time.strftime("%Y-%m-%d", time.localtime(t))
+
+
+def _provider_used(u: dict, name: str, now: float | None = None) -> int:
+    """Tokens a provider has used on its own day (0 once its day has turned; an entry with no day is today's here)."""
+    mine = (u.get("providers") or {}).get(name) or {}
+    t = time.time() if now is None else now
+    if mine.get("day", time.strftime("%Y-%m-%d", time.localtime(t))) != _provider_day(name, t):
+        return 0
+    return int(mine.get("in", 0)) + int(mine.get("out", 0))
+
+
+def _to_day_end(name: str) -> float:
+    """Seconds until a provider's own next day."""
+    return _to_utc_midnight() if _family(name) in _UTC_DAY else _to_midnight()
+
+
 def _today(u: dict) -> dict:
     day = time.strftime("%Y-%m-%d")
     if u.get("day") != day:
         tasks = u.get("tasks") or {}                   # a task's own total outlasts the day
+        # a provider still on its own day (UTC, past midnight here) keeps its count
+        keep = {n: v for n, v in (u.get("providers") or {}).items()
+                if isinstance(v, dict) and v.get("day") and v.get("day") == _provider_day(n)}
         u.clear()
-        u.update({"day": day, "providers": {}, "tasks": tasks})
+        u.update({"day": day, "providers": keep, "tasks": tasks})
     return u
 
 
@@ -737,9 +768,10 @@ def _retry_after(headers) -> float:
 # than a whole minute's allowance goes straight to the next provider. cloud.pace overrides these, per provider:
 # {"cerebras": {"rpm": 5, "tpm": 30000}}; cloud.pace_max_wait: the longest wait for room (seconds, default 90).
 PACE: dict[str, dict] = {
-    # 30,000 new tokens a minute, 90,000 with the cached part (earlier steps' text sent again): a step over 30,000
-    # waits for an empty minute (task 55's ~30,000-token steps did go through), and only one over 90,000 never fits
-    "cerebras": {"rpm": 5, "tpm": 30_000, "tpm_total": 90_000, "checked": "2026-11-15",
+    # 30,000 tokens a minute, a hard ceiling (Nov 22, task 78: the "90,000 with the cached part" of Nov 15 was wrong;
+    # a 32,383-token step was refused on an empty minute, waited 60 s, refused again, on both keys, step after step).
+    # Its replies say so too (x-ratelimit-limit-tokens-minute: 30000), and those live figures win (pace_for).
+    "cerebras": {"rpm": 5, "tpm": 30_000, "checked": "2026-11-22",
                  "source": "https://inference-docs.cerebras.ai/support/rate-limits"},
     # Nov 15, the user: "Build this type of limit in for the widely used providers". Free-tier figures for each one's
     # default model here; a different model can have other limits (set cloud.pace.<name> for it). Where the
@@ -755,9 +787,32 @@ PACE: dict[str, dict] = {
 _SENT: dict[str, list] = {}                            # provider -> [(time, tokens)] sent in the last minute
 
 
+REPLY_ROOM = 4_000                                     # the most of a step's reply counted against a minute
+
+
+def reply_room(max_tokens: int) -> int:
+    """How much of the reply a step's size counts (Nov 22: a minute's tokens hold the reply too)."""
+    return max(0, min(int(max_tokens or 0), REPLY_ROOM))
+
+
+def _live_minute(name: str) -> dict:
+    """The per-minute limits a provider reported on its own replies (Cerebras: x-ratelimit-limit-tokens-minute and
+    -requests-minute), as {"tpm", "rpm"}; a reported token limit is the whole minute, so no "tpm_total" over it.
+    Only the headers that name the minute: Groq's unsuffixed ones are left to PACE."""
+    h = (_live().get(name) or {}).get("headers") or {}
+    out = {}
+    tpm, rpm = _int(h.get("x-ratelimit-limit-tokens-minute")), _int(h.get("x-ratelimit-limit-requests-minute"))
+    if tpm > 0:
+        out.update({"tpm": tpm, "tpm_total": 0})
+    if rpm > 0:
+        out["rpm"] = rpm
+    return out
+
+
 def pace_for(cc: dict, name: str) -> dict:
     base = PROVIDERS[name].base if name in PROVIDERS else ""     # a second key: the same limits, its own minute
     mine = dict(PACE.get(name) or PACE.get(base) or {})
+    mine.update(_live_minute(name) or (_live_minute(base) if base else {}))                  # what the provider itself last said, over our figures
     mine.update(((cc or {}).get("pace") or {}).get(base) or {})
     mine.update(((cc or {}).get("pace") or {}).get(name) or {})
     return {k: int(mine[k]) for k in ("rpm", "tpm", "tpm_total") if int(mine.get(k) or 0) > 0}
@@ -793,8 +848,7 @@ def paced(name: str, tokens: int) -> None:
 
 def _check_budget(cc: dict, name: str, task_tokens: int, whole_task: bool = True) -> None:
     u = _today(_usage())
-    mine = u["providers"].get(name) or {}
-    used = mine.get("in", 0) + mine.get("out", 0)                  # this provider's tokens today
+    used = _provider_used(u, name)                                  # this provider's tokens on its own day
     usd = sum(v.get("usd", 0.0) for v in u["providers"].values())  # dollars: all providers together
     so_far = int((u.get("tasks") or {}).get(_TASK["key"], 0)) if _TASK["key"] else 0
     limit = task_limit(cc)
@@ -812,7 +866,11 @@ def _check_budget(cc: dict, name: str, task_tokens: int, whole_task: bool = True
 
 def _record(cc: dict, name: str, tin: int, tout: int) -> None:
     u = _today(_usage())
-    v = u["providers"].setdefault(name, {"in": 0, "out": 0, "usd": 0.0, "calls": 0})
+    day = _provider_day(name)
+    v = u["providers"].get(name)
+    if not isinstance(v, dict) or v.get("day", time.strftime("%Y-%m-%d")) != day:
+        v = u["providers"][name] = {"in": 0, "out": 0, "usd": 0.0, "calls": 0}   # its own day has turned: from 0
+    v["day"] = day
     v["in"] += tin
     v["out"] += tout
     v["calls"] += 1
@@ -854,10 +912,9 @@ def switch_out(cfg: dict) -> dict:
     u, now, cap = usage_today(), time.time(), int(cc.get("max_tokens_per_day", 1_000_000))
     out = []
     for n in names:
-        mine = u["providers"].get(n) or {}
         until = _out_until(n)
-        if until <= now and mine.get("in", 0) + mine.get("out", 0) >= cap:
-            until = now + _to_midnight()
+        if until <= now and _provider_used(u, n, now) >= cap:
+            until = now + _to_day_end(n)
         if until > now:
             out.append((PROVIDERS[n].spoken, until))
     return {"order": [PROVIDERS[n].spoken for n in names], "out": out,
@@ -917,11 +974,19 @@ def out_choice(status_path: Path, task_id: int) -> str:
         return ""
 
 
+# only words that plainly mean the provider's own day, never "today", "have a nice day", or a bare "quota" (Nov 21:
+# a per-minute quota rested a provider for hours). A refusal naming the minute as well is a short rest.
+_DAY_USED = re.compile(r"per[ _-]?day|\bdaily\b|\bday limit\b|\btoday's limit\b|\(rpd\)|\(tpd\)")
+_MINUTE = re.compile(r"per[ _-]?minute|\bminutes?\b|\(rpm\)|\(tpm\)")
+_LINK = re.compile(r"https?://\S+")
+
+
 def _why_short(e: Exception) -> str:
     """A provider's refusal in a few plain words, for the stop message."""
     text = str(e).lower()
     status = getattr(e, "status", 0)
-    if status == 429 and ("daily" in text or "day" in text or "quota" in text):
+    said = _LINK.sub(" ", text)                       # a link's words are not the refusal (Nov 21)
+    if status == 429 and _DAY_USED.search(said) and not _MINUTE.search(said):
         return "its day is used up"
     if status == 429:
         return "too many requests"
@@ -1057,11 +1122,22 @@ class Chain:
             steps.info("%s %s.", "Now on" if self.used else "Working on", who)   # the first, and each switch
             self.used.append(who)
 
+    def _first_ceiling(self, max_tokens: int) -> int:
+        """The most a step may be for the first provider in the order with a per-minute token limit: that limit less
+        the reply's room (0 when none has one)."""
+        for name, _spoken, _backend, m in self.links:
+            if _too_small(m):
+                continue
+            tpm = pace_for(self.cc, name).get("tpm", 0)
+            if tpm:
+                return max(0, tpm - reply_room(max_tokens))
+        return 0
+
     def chat(self, model: str, messages: list[dict], threads: int, max_tokens: int, should_stop) -> str:
         # a big step goes to the cloud smaller too (the other files as outlines): one over a provider's minute
         # fell to weaker models (Nov 16, task 56: ~30,000-token steps against Cerebras's 30,000 a minute went to
         # NVIDIA's 20B, which sent no edits). cloud.cloud_step_tokens, default 20,000; 0 = off
-        aim = int(self.cc.get("cloud_step_tokens", 20_000) or 0)
+        aim, first = int(self.cc.get("cloud_step_tokens", 20_000) or 0), messages
         if aim and self.links and LOCAL_SHRINK is not None and prompt_tokens(messages) > aim:
             smaller = LOCAL_SHRINK(messages, aim)
             if prompt_tokens(smaller) < prompt_tokens(messages):
@@ -1070,6 +1146,19 @@ class Chain:
                 steps.info("This step was made smaller (the other files as outlines): about %s tokens instead of "
                            "%s.", f"{prompt_tokens(smaller):,}", f"{prompt_tokens(messages):,}")
                 messages = smaller
+        # still over the first paced provider's minute (its limit less the reply's room): cut again, aiming at what
+        # that provider can take, so leaving out the files the step doesn't name gets its chance (Nov 23, task 78 on
+        # bbf0c59: aimed only at 20,000, the leave-out stage gave up, and steps of 32,349 and 29,987 + 4,000 reply
+        # never reached Cerebras)
+        ceiling = self._first_ceiling(max_tokens)
+        if ceiling and LOCAL_SHRINK is not None and prompt_tokens(messages) > ceiling:
+            fitted = LOCAL_SHRINK(first, ceiling)
+            if prompt_tokens(fitted) <= ceiling:
+                log.info("switching: step cut to fit the first provider's minute: about %d -> %d tokens",
+                         prompt_tokens(messages), prompt_tokens(fitted))
+                steps.info("This step was cut to fit %s's minute (files it isn't about left out): about %s tokens.",
+                           self.links[0][1], f"{prompt_tokens(fitted):,}")
+                messages = fitted
         short_waits = 0
         while True:
             out = self._try_links(messages, threads, max_tokens, should_stop)
@@ -1116,6 +1205,7 @@ class Chain:
     def _try_links(self, messages, threads, max_tokens, should_stop):
         """The step's answer from the first provider with free tokens, or None when all are out."""
         size = prompt_tokens(messages)
+        need = size + reply_room(max_tokens)          # its minute holds the reply too (Nov 22)
         # a key passed over for its twin gets the step back if the twin fails, before any other provider (Nov 17,
         # task 58: Cerebras's 2nd key sent an empty reply, the step went on past the 1st key, which had room 18 s
         # later, and down to this PC's 3B model)
@@ -1132,15 +1222,15 @@ class Chain:
                 continue
             if name in self.too_big and size >= self.too_big[name]:
                 continue                               # it said a step this big is too large
-            room = pace_wait(self.cc, name, size)
+            room = pace_wait(self.cc, name, need)
             if room < 0:                               # bigger than its whole minute: never fits, so the next
                 self.too_big[name] = min(size, self.too_big.get(name, size))
                 pc = pace_for(self.cc, name)
                 tpm = pc.get("tpm_total", pc.get("tpm", 0))
-                log.info("switching: %s takes about %d tokens a minute; a step of about %d won't fit", spoken, tpm, size)
+                log.info("switching: %s takes about %d tokens a minute; a step of about %d won't fit", spoken, tpm, need)
                 self.why_not[spoken] = "a step this big doesn't fit its minute"
                 steps.info("%s takes about %s tokens a minute, and this step is about %s; trying the next provider.",
-                           spoken, f"{tpm:,}", f"{size:,}")
+                           spoken, f"{tpm:,}", f"{need:,}")
                 continue
             if room > 0 and name not in given_back:
                 # the same provider's other key, later in the order, with room sooner: that one takes this step
@@ -1149,7 +1239,7 @@ class Chain:
                 later = self.links[[l[0] for l in self.links].index(name) + 1:]
                 twin = next((l for l in later if _family(l[0]) == _family(name) and _out_until(l[0]) <= time.time()
                              and not (l[0] in self.too_big and size >= self.too_big[l[0]]) and not _too_small(l[3])
-                             and 0 <= pace_wait(self.cc, l[0], size) < room), None)
+                             and 0 <= pace_wait(self.cc, l[0], need) < room), None)
                 if twin is not None:
                     log.info("switching: %s's minute is full for %.0f s more; its other key, %s, has room sooner",
                              spoken, room, twin[1])
@@ -1167,7 +1257,7 @@ class Chain:
                     time.sleep(1)
             for attempt in (1, 2):
                 try:
-                    paced(name, size)
+                    paced(name, need)
                     out = backend.chat(m, messages, threads, max_tokens, should_stop)
                     if not str(out or "").strip():     # an empty reply isn't an answer (Nov 15, task 56: empty
                         # replies were read as "no edits needed" for 6 files); the next provider, not marked out
@@ -1193,7 +1283,7 @@ class Chain:
                     steps.info("%s. Going to this PC's model.", str(e)[:1].upper() + str(e)[1:])
                     return self._local(e, messages, threads, max_tokens, should_stop)
                 except ProviderCapOut as e:            # this provider's own day is used up: the next one
-                    _mark_out(name, _to_midnight())
+                    _mark_out(name, _to_day_end(name))
                     self.why_not[spoken] = "its day is used up"
                     log.warning("switching: %s; trying the next", e)
                     steps.info("%s; trying the next provider.", e)

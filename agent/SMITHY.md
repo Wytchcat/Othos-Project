@@ -56,6 +56,12 @@ Coding requests go to the Smithy automatically. Task numbers are the Smithy's ow
   "have the Smithy write a PowerShell script to back up my drafts",
   "ask the Smithy to build a small to-do list web page",
   "ask the Smithy to make a Joomla override for the article layout that shows the author photo".
+- **Asked first, every time** (Nov 21, precept 2): a task or follow-up started by voice is never queued at
+  once. Othos says what it would send and where: "I'd send this to The Smithy, using cloud models: a
+  review, gaming.py. Shall I start it?" Only a whole, plain answer starts it ("yes", "start it", "go
+  ahead"); "Yes, but review agent dot py instead" or "Okay, what will it cost?" starts nothing. While
+  a guest has been introduced, Smithy tasks aren't started by voice at all. Othos can't tell voices
+  apart, so a spoken yes stops accidents, not people: whoever is on the call can say it.
 - **When The Smithy (or Firestarter) isn't open** (Nov 14): Othos asks "The Smithy isn't open.
   Shall I open it and queue this?" and on a yes opens `app\Smithy.exe` (only that program, from
   Othos's own `app` folder) and queues the task. When the window is open but its worker stopped,
@@ -71,7 +77,11 @@ Coding requests go to the Smithy automatically. Task numbers are the Smithy's ow
 - **Read:** "read me Smithy task 3", then "read the rest" / "go on" (code described, not spelled out).
 - **Show:** "show me Smithy task 3" (a build opens its folder; otherwise Notepad++).
 - **Follow-up / new version:** "ask about Smithy task 3: also count characters".
-- **Keep / discard:** "keep Smithy task 3" -> "Say yes or no." Only a clear yes marks it.
+- **Keep / discard:** "keep Smithy task 3" -> "Say yes or no." Only a whole, plain answer marks it:
+  "yes", "keep it", "discard it", or "keep task 3" for the task being asked about, with at most
+  please, thanks or Othos's name. Anything more ("Okay, what does it do?", "Yes, keep task 12
+  please") changes nothing, and Othos says what to say. (Nov 21: replies starting with okay or yes
+  kept tasks.)
 - **Work log:** "read me the Smithy log" (latest three, "go on" for more), "show me the Smithy log".
 - **"It's ready":** "Smithy task 3, the build: small to-do list web page, is ready." between turns.
   When Othos starts, finished work is asked about first ("While you were away..."), and a plan
@@ -348,8 +358,11 @@ the step line says why. A task on this PC's model alone fails with that reason. 
     Other task types (review, fix, script) keep `max_tokens_per_task`. The daily limits still apply.
   - `max_tokens_per_day` (1,000,000). The day limit counts
     **each provider on its own**: when one reaches it, switching moves on to the next, and that
-    one is skipped until midnight. (Until Nov 13 it was one total for all providers, which
-    stopped switching while Cerebras still had tokens left.)
+    one is skipped until its own day starts again. (Until Nov 13 it was one total for all providers, which
+    stopped switching while Cerebras still had tokens left.) **Each provider's day is its own** (Nov 22):
+    Cerebras (both keys) and Cloudflare start a new day at midnight UTC (4 PM PST), the others at
+    midnight here. Until Nov 22 every count ran midnight to midnight here, so after 4 PM a Cerebras key
+    that Cerebras had reset was still held out by our count until midnight.
   - With `prices` set (dollars per million tokens, `[input, output]` per provider),
     `max_usd_per_day` ($2) applies.
   - Today's use is in `state\cloud-usage.json`.

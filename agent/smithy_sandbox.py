@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from contextvars import ContextVar
 from pathlib import Path
@@ -44,6 +45,59 @@ def about() -> str:
 
 def is_test(rel: str) -> bool:
     return bool(re.match(r"(?i)^(?:test_\w*|\w*_test)\.py$", Path(rel).name))
+
+
+# ---------------------------------------------------------------- the Sandbox's window, minimized (Nov 22, the user:
+# "always minimize sandbox windows automatically so that they don't keep blocking my screen"). A setting of The Smithy
+# for every test run: smithy.json "sandbox_minimized" (on unless set to false). Each window is minimized once, without
+# taking the focus, so it can be opened again from the taskbar to watch.
+def minimize_wanted(cfg: dict) -> bool:
+    return (cfg or {}).get("sandbox_minimized", True) is not False
+
+
+def _is_sandbox_window(title: str, proc: str) -> bool:
+    """A window of Windows Sandbox itself: a title, owned by one of its own programs (never a file called sandbox)."""
+    p = (proc or "").lower()
+    return bool((title or "").strip()) and (p.startswith("windowssandbox") or p == "wsb.exe")
+
+
+def _minimize_sandbox_windows(seconds: float = 180) -> None:
+    """For a few minutes after a Sandbox starts: each new Windows Sandbox window, minimized once. Never fails a run."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        import psutil
+        user32 = ctypes.windll.user32
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        done: set[int] = set()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            found: list[int] = []
+
+            def look(hwnd, _):
+                if hwnd in done or not user32.IsWindowVisible(hwnd):
+                    return True
+                n = user32.GetWindowTextLengthW(hwnd)
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                try:
+                    name = psutil.Process(pid.value).name()
+                except Exception:
+                    name = ""
+                if _is_sandbox_window(buf.value, name):
+                    found.append(hwnd)
+                return True
+            user32.EnumWindows(proc_type(look), 0)
+            for hwnd in found:
+                user32.ShowWindow(hwnd, 7)                 # SW_SHOWMINNOACTIVE: minimized, the focus stays put
+                done.add(hwnd)
+                log.info("sandbox: its window was minimized")
+            time.sleep(1)
+    except Exception as e:                                 # never a reason for a test run to fail
+        log.info("sandbox: couldn't minimize its window (%s)", e)
 
 
 def _wsb(*args: str, timeout: float = 60) -> tuple[int, str]:
@@ -237,6 +291,8 @@ def run_tests(job_id: int, folder: Path, rels: list[str], cfg: dict, results_dir
         sid = m.group(0)
         _remember(started_file, sid, add=True)
         viewer = subprocess.Popen(["wsb", "connect", "--id", sid], creationflags=_NO_WINDOW)   # a signed-in session
+        if minimize_wanted(cfg):                           # its window off the person's screen (Nov 22, the user)
+            threading.Thread(target=_minimize_sandbox_windows, daemon=True, name="sandbox-minimize").start()
         started, runner = False, None
         while time.monotonic() < limit and not started:
             if should_stop:

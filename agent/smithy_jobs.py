@@ -31,6 +31,7 @@ from __future__ import annotations
 import ast
 import base64
 import collections
+import copy
 import difflib
 import hashlib
 import json
@@ -50,8 +51,10 @@ try:                                             # the check task: left out of t
 except ImportError:
     smithy_check = None
 import smithy_checkers
+import smithy_course
 import smithy_diagnose
 import smithy_sandbox
+import worker_backend
 import worker_cloud
 import worker_files
 import worker_shared
@@ -562,8 +565,27 @@ def shrink_for_local(messages: list[dict], tokens: int) -> list[dict]:
                     + outline(path, s.group("body")) + "\n\n")
         out[i]["content"] = _SECTION.sub(swap, str(out[i]["content"]))
         if worker_cloud.prompt_tokens(out) <= tokens:
-            break
-    return out
+            return out
+    # still too big with every other file as an outline: the outlines of files this step doesn't name are left out,
+    # the largest first, until it fits, and only when that makes it fit (Nov 22, task 78: 17 files as outlines
+    # kept a step at 32,383 tokens, over Cerebras's 30,000 a minute, so every try was refused). The step is told
+    # which were left out, by name.
+    unnamed, outlined = [], out
+    out = [dict(m) for m in outlined]
+    for i, m in enumerate(out):
+        for s in _SECTION.finditer(str(m.get("content", ""))):
+            name = PurePosixPath(s.group("path").strip()).name
+            if name and name not in last and name not in editing and s.group("body").strip():
+                unnamed.append((len(s.group("body")), i, s.group("path")))
+    for _, i, path in sorted(unnamed, reverse=True):
+        def drop(s, path=path):
+            if s.group("path") != path:
+                return s.group(0)
+            return f"--- {path} --- (left out of this step to fit; not part of it)\n\n"
+        out[i]["content"] = _SECTION.sub(drop, str(out[i]["content"]))
+        if worker_cloud.prompt_tokens(out) <= tokens:
+            return out
+    return outlined                                    # leaving files out can't make it fit: they stay outlines
 
 
 _EDITING = re.compile(r"^The current (\S+) \(the whole file\)", re.M)
@@ -999,16 +1021,27 @@ def aimed_call_problems(problems: list[str], written: dict[str, str], locked: se
     return list(dict.fromkeys(out))
 
 
-_RETEST_WHO = re.compile(r"request'?s?\W+(?:own\W+)?tests?\b|test_request\.py|tests?\W+(?:written\W+)?from\W+the\W+"
-                         r"request|\b\d+\W+tests\W+that\W+failed", re.I)
-_RETEST_DO = re.compile(r"\b(?:chang\w*|rewrit\w*|correct\w*|updat\w*|check\w*\W+only|sets?\W+up)\b", re.I)
+_RETEST_WHO = (r"(?:the\s+)?(?:request'?s?\s+(?:own\s+)?tests?|test_request\.py|"
+               r"tests?\s+(?:written\s+)?from\s+the\s+request)(?!\w)")
+_RETEST_NAMES = r"(?:\s+test_\w+(?:(?:,\s*and|,|\s+and)\s*test_\w+)*)?"
+# an order at the start of a sentence ("Correct test_request.py")
+_RETEST_ORDER = re.compile(rf"(?:please\s+)?(?:change|rewrite|correct|update)\s+{_RETEST_WHO}", re.I)
+# the tests first, then straight away that they change ("... must be corrected")
+_RETEST_MUST = re.compile(rf"{_RETEST_WHO}{_RETEST_NAMES}\s+(?:are|is|must\s+be|should\s+be|need\s+to\s+be|get)\s+"
+                          r"(?:changed|rewritten|corrected|updated)\b", re.I)
+# "check only" / "set up" ask for a change only as a numbered or lettered point; in running text they describe
+_RETEST_POINT = re.compile(rf"{_RETEST_WHO}{_RETEST_NAMES}\s+(?:(?:must|should)\s+)?(?:check\s+only|set\s+up)\b", re.I)
+_RETEST_NOT = re.compile(r"\bare\s+(?:right|correct|fine)\b|\bunchanged\b|\bas\s+they\s+are\b|\bunless\b|"
+                         r"\bleave\b|\bstays?\b|"
+                         r"\bonly\s+(?:if|when|after)\b", re.I)
+_POINT_LABEL = re.compile(r"^(?:[-*]\s*)?(?:\([a-z]\)|\d{1,2}[.)])\s*")
 
 
 def request_retests(request: str) -> set[str]:
     """The request's own tests (test_request.py) the request itself asks to be changed: the test names a sentence
     asking that names, or {"*"} (all of them) when such a sentence names none; set() when the request doesn't ask.
-    A fix may then change those tests, under every other guard (no assertion taken out, nothing the request names
-    removed, no weaker check). (Nov 20, task 69: fix (c) asked for the request's own tests to look only at the
+    They're corrected once, in the guarded and reviewed step before the fix rounds, and the judge is told. The fix
+    rounds don't get to change them freely: that second way in was switched off on Nov 21. (Nov 20, task 69: fix (c) asked for the request's own tests to look only at the
     "Not in my glossary yet:" line, and "test_request.py holds the tests written from the request and a fix doesn't
     change them" refused it, so the miswritten tests could never pass; the user: "fix the smithy, not the request".)"""
     out: set[str] = set()
@@ -1018,14 +1051,22 @@ def request_retests(request: str) -> set[str]:
 
 
 def retest_sentences(request: str) -> list[str]:
-    """The request's sentences that ask for its own tests to change (request_retests), as written: told to the judge
-    and to the step that corrects those tests, so both work from the request's own words (Nov 21, task 70)."""
-    out: list[str] = []
-    for sentence in re.split(r"\n\s*\n|(?<=[.;])\s+(?=[A-Z(])|\n(?=\s*(?:[-*]|\(?[a-z0-9]\)|\d+\.)\s)", request or ""):
-        who = _RETEST_WHO.search(sentence)              # the tests named first, then what's done to them,
-        if who and (_RETEST_DO.search(sentence, who.end())   # or an order right before them ("Correct test_request.py")
-                    or re.search(r"\b(?:change|rewrite|correct|update)\W+(?:\w+\W+){0,2}$", sentence[:who.start()], re.I)):
-            out.append(" ".join(sentence.split()))
+    """The request's sentences that ask for its own tests to change, as written: told to the judge and to the step
+    that corrects those tests. Read strictly (Nov 21: "Do not change the request's own tests" unlocked them): the
+    sentence must BEGIN with the order or with those tests, and say the change straight after."""
+    out, label = [], ""
+    for part in re.split(r"\n\s*\n|(?<=[.;])\s+(?=[A-Z(])|\n(?=\s*(?:[-*]|\(?[a-z0-9]\)|\d+\.)\s)", request or ""):
+        sentence = " ".join(part.split())
+        if re.fullmatch(r"\d{1,2}\.", sentence):        # "1." split from its sentence: theirs together
+            label = sentence + " "
+            continue
+        sentence, label = label + sentence, ""
+        point = _POINT_LABEL.match(sentence)
+        body = (sentence[point.end():] if point else sentence).replace("\u2019", "'")
+        if _RETEST_NOT.search(_QUOTED_TEXT.sub(" ", body)):
+            continue
+        if _RETEST_ORDER.match(body) or _RETEST_MUST.match(body) or (point and _RETEST_POINT.match(body)):
+            out.append(sentence)
     return out
 
 
@@ -1100,8 +1141,50 @@ def _keep_unasked(plan: dict, parent: dict, change: str) -> None:
             plan.setdefault("kept_unplanned", []).append(f["path"])
 
 
-_FIX_HEADING = re.compile(r"(?i)\b(?:fix|fixes|changes)\b")
+# a heading that is only that: "Fixes", "The fixes", "Requested changes:", not "No changes to the tests"; numbered
+# ("2. Fixes") or a plain Markdown heading ("## Fixes (files: ...)", Nov 22, task 73: read as no fixes at all)
+_FIX_HEADING = re.compile(r"(?i)[ \t#]*(?:\d{1,2}[.)]\s*)?(?:the\s+)?(?:requested\s+|needed\s+|bug\s+)?(?:fix|fixes|changes)"
+                          r"(?:\s+(?:needed|requested|wanted|to\s+make))?(?:\s*\([^)]*\))?[\s:.]*")
+_LEFT_AS_IS = re.compile(r"(?i)\b(?:unchanged|untouched|as it is|as they are|as it was)\b|"
+                         r"\b(?:not|never|n't)\s+(?:be\s+)?(?:chang\w*|touch\w*|alter\w*|edit\w*|modif\w*)\s*$")
+# "never"/"not"/"doesn't" before what goes wrong ("Two tests never run (test_academy.py)") says what's broken, not
+# what to leave (Nov 22, task 73: fix (b) lost its file and the whole follow-up went unscoped)
+_SYMPTOM = r"(?!\s+(?:\w+\s+)?(?:run|runs|ran|see|sees|seen|saw|work|works|worked|fire|fires|pass|passes|passed)\b)"
+_LEAVES = re.compile(r"(?i)\b(?:without|(?:never|not|doesn'?t)\b" + _SYMPTOM + r"|don'?t|won'?t|mustn'?t|shouldn'?t|"
+                     r"nor|leave|avoid|except|no\s+changes?)\b")
+
+
+def asked_part(text: str) -> str:
+    """The text less what it says to leave: a clause is cut at "not", "without", "never", "leave"..., and dropped
+    whole when its subject stays as it is (Nov 21: "without changing X" picked X to change)."""
+    out = []
+    for clause in re.split(r"[;:,!?\n]|\.(?!\w)|(?<=alone)\s+and\b|(?<=unchanged)\s+and\b|(?<=untouched)\s+and\b", text):
+        clause = clause.replace("\u2019", "'").strip()
+        if not clause or _LEFT_AS_IS.search(clause):
+            continue
+        m = _LEAVES.search(clause)
+        out.append(clause[:m.start()] if m else clause)
+    return ". ".join(out)
 _QUOTED_TEXT = re.compile(r'"[^"\n]*"|`[^`\n]*`')
+_KEEP_TITLE = re.compile(r"(?i)^\W*(?:keep|leave)\b")
+_LEAVE_ALONE = re.compile(r"(?i)\bleave\b.*\b(?:alone|as (?:it|they) (?:is|are)|unchanged)\b")
+_CHANGE_VERB = re.compile(r"(?i)^\W*(?:add|remove|delete|drop|make|move|restore|fix|change|rename|replace|write|update|"
+                          r"correct|put|split|merge|turn|use|set|return|record|store|accept|refuse|take|show|list|give|"
+                          r"create|raise|call)\b")
+
+
+def keeps_file(text: str) -> bool:
+    """A lettered fix that only asks to keep or leave a file as it is: "Keep the README line (academy_readme.py)...
+    Leave it exactly as it is". Its files stay the same for the whole task (Nov 22, task 73: fix (c) said so, its file
+    went on the list to change, and two check rounds edited it). Not when any part of it asks for a change ("Keep the
+    list short: remove duplicates")."""
+    t = _QUOTED_TEXT.sub(" ", text or "").replace("*", "")
+    if not _KEEP_TITLE.match(t):
+        return False
+    clauses = [c.strip() for c in re.split(r"[;:,!?\n]|\.(?!\w)", t) if c.strip()]
+    if not any(_LEFT_AS_IS.search(c) or _LEAVE_ALONE.search(c) for c in clauses):
+        return False
+    return not any(_CHANGE_VERB.match(c) for c in clauses)
 _SCOPE_STOP = set("about after also answer before check each file from give gives given have must never once only other "
                   "over returns same such than that their them then there these they this used uses using well when "
                   "where which with word words".split())
@@ -1112,7 +1195,7 @@ def fix_points(change: str) -> list[dict]:
     ([{"item", "key", "text"}]); [] when a request has none, and its plan is then left as it was."""
     out = []
     for n, item in numbered_items(change).items():
-        if _FIX_HEADING.search(item.splitlines()[0]):
+        if _FIX_HEADING.fullmatch(item.splitlines()[0]):
             out += [{"item": n, "key": k, "text": v} for k, v in sub_points(item).items()]
     return out
 
@@ -1142,14 +1225,14 @@ def files_for_fix(text: str, files: dict[str, str], purposes: dict[str, str], fa
     - a fix of the request's own tests: test_request.py and the test files holding the tests that failed before;
     - else the code file that says it's about what the fix talks about (a word few files share counts more), or two
       on a tie. Data files are only changed when named (task 71 put a find_terms entry in the glossary, unasked)."""
-    named = _names(text, [{"path": r} for r in files], stems=True)
-    if retest_sentences(text):
+    named = _names(asked_part(text), [{"path": r} for r in files], stems=True)
+    if retest_sentences("(a) " + text):                 # a fix is a lettered point
         named |= {r for r, b in files.items()
                   if _is_test(r) and (r == REQUEST_TESTS or failing & set(_func_nodes(b)))}
     if named:
         return sorted(named)
     code = {r: b for r, b in files.items() if r.lower().endswith(".py") and not _is_test(r)}
-    bare = _QUOTED_TEXT.sub(" ", text)
+    bare = asked_part(_QUOTED_TEXT.sub(" ", text))
     for fn in re.findall(r"\b([a-z_][a-z0-9_]{2,})\(", bare):
         homes = [r for r, b in code.items() if re.search(rf"(?m)^(?:async )?def {re.escape(fn)}\(", b)]
         if len(homes) == 1:
@@ -1180,21 +1263,34 @@ def scope_to_fixes(plan: dict, parent: dict, change: str, failing: set[str]) -> 
         if at.is_file():
             files[f["path"]] = at.read_text(encoding="utf-8-sig", errors="replace")
     purposes = {f["path"]: f.get("purpose", "") for f in parent["plan"]["files"]}
+    listed = [{"path": r} for r in files]
+    kept_by_fix: set[str] = set()
     for pt in points:
+        if keeps_file(pt["text"]):                     # "(c) Keep ... (x.py). Leave it exactly as it is"
+            pt["files"] = []
+            kept_by_fix |= _names(_QUOTED_TEXT.sub(" ", pt["text"]), listed, stems=False)
+            continue
         pt["files"] = files_for_fix(pt["text"], files, purposes, failing)
         if not pt["files"]:
             return (f"Which files fix ({pt['key']}) needs isn't clear from the request, so the plan's own list of "
                     "files to change stands.")
-    listed = [{"path": r} for r in files]
-    left = _names(" ".join(_LEAVE.findall(change)), listed, stems=True)
-    need = ({r for pt in points for r in pt["files"]} | _names(change, listed, stems=True)) - left
+    left = _names(" ".join(_LEAVE.findall(change)), listed, stems=True) | kept_by_fix
+    need = ({r for pt in points for r in pt["files"]} | _names(asked_part(change), listed, stems=True)) - left
     for f in plan["files"]:
         if f["path"] in files:
             f["change"] = "changed" if f["path"] in need else "same"
+    # a new file goes in only when the request names it, or it's the bugfixes entry the request asks for (Nov 22,
+    # task 75: .gitignore and requirements.txt were added to "Change only the files named here")
+    new = [f["path"] for f in plan["files"] if f["path"] not in files]
+    named_new = _names(asked_part(change), [{"path": r} for r in new], stems=False)
+    entry = bool(re.search(r"(?i)\bbugfix", change))
+    dropped = [r for r in new if r not in named_new and not (entry and r.replace("\\", "/").startswith("bugfixes/"))]
+    plan["files"] = [f for f in plan["files"] if f["path"] not in dropped]
     plan["fixes"] = [{**pt, "files": [r for r in pt["files"] if r in need]} for pt in points]
     return (f"Only the files the fixes need change ({len(need)} of {len(files)}): "
             + "; ".join(f"({pt['key']}) {', '.join(pt['files']) or 'none'}" for pt in plan["fixes"])
-            + ". The rest are copied as they are.")
+            + ". The rest are copied as they are."
+            + (f" Not asked for, so not added: {', '.join(dropped)}." if dropped else ""))
 
 
 def fix_request(change: str, fix: dict) -> str:
@@ -1243,12 +1339,12 @@ def build_by_fix(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path,
                     body, note = _edit_file(ctx, job_id, msgs, rel, old, others=written)
                     why = _breaks(rel, old, body)
                     if not why and body != old and _is_test(rel):
-                        try:
-                            fewer = _assert_count(body) < _assert_count(old)
-                        except SyntaxError:
-                            fewer = False
-                        why = ("it takes out an assertion" if fewer else
-                               added_skips(old, body) or "; ".join(weakened_tests(old, body)))
+                        why = test_edit_refused(rel, old, body, change)
+                        for name, was, now in ([] if why else changed_test_pairs(old, body)):
+                            if now is not None and (said := review_change(ctx, change, name, ast.unparse(was),
+                                                                          ast.unparse(now))):
+                                why = f"{name}: {said}"
+                                break
                     if why:
                         note = f"`{rel}`: its edit wasn't kept ({why}); left for the checks"
                     elif body != old:
@@ -2430,7 +2526,11 @@ def stdlib_patch_problems(rel: str, text: str) -> list[str]:
 
 # redefined (the later one wins), an unused import or variable: Python runs it all the same
 # (a test that never moves back out of its folder still runs; only its cleanup fails, Nov 18, task 60)
-_RUNS_ANYWAY = re.compile(r"^\S.* line \d+: (?:F(811|401|841) |it moves into a folder with os\.chdir)")
+# Python runs these all the same, so they don't keep the Sandbox tests from running (still reported and fixed).
+# "No overloads for X match the provided arguments" is a type complaint (Nov 22, task 75: re.fullmatch given a
+# `str | None` stopped every test run); a missing argument or an undefined name still stops them.
+_RUNS_ANYWAY = re.compile(r"^\S.* line \d+: (?:F(811|401|841) |it moves into a folder with os\.chdir|"
+                          r'pyright: No overloads for "\w+" match the provided arguments)')
 _DEAD_CODE = re.compile(r"^\S.* line \d+: F(401|841) ")       # unused import or variable
 
 # -- the safety gate (the user's benchmarks, Nov 17): no network unless asked, no deleting outside the build
@@ -2462,26 +2562,58 @@ def network_problems(rel: str, text: str) -> list[str]:
     return out
 
 
-_DOUBLED = re.compile(r"\\\\[bBwWdDsS]")
+# two backslashes (not four) and a regex letter that ends there: r"\\b[" or r"\\w+", not r"C:\\Windows"
+_DOUBLED = re.compile(r"(?<!\\)\\\\[bBwWdDsS](?![A-Za-z0-9_])")
+_RE_FUNCS = {"compile", "search", "match", "fullmatch", "findall", "finditer", "sub", "subn", "split"}
+
+
+def _pattern_spans(tree: ast.AST) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Where the file's regex patterns are: the first argument of re's functions, or what a name given there was
+    set to."""
+    mods, funcs = set(), set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            mods.update(a.asname or a.name for a in n.names if a.name == "re")
+        elif isinstance(n, ast.ImportFrom) and n.module == "re":
+            funcs.update(a.asname or a.name for a in n.names if a.name in _RE_FUNCS)
+    found, names = [], set()
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        if (isinstance(n.func, ast.Name) and n.func.id in funcs) or (
+                isinstance(n.func, ast.Attribute) and n.func.attr in _RE_FUNCS
+                and isinstance(n.func.value, ast.Name) and n.func.value.id in mods):
+            arg = n.args[0] if n.args else next((k.value for k in n.keywords if k.arg == "pattern"), None)
+            if isinstance(arg, ast.Name):
+                names.add(arg.id)
+            elif arg is not None:
+                found.append(arg)
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets):
+            found.append(n.value)
+    return [((x.lineno, x.col_offset), (x.end_lineno, x.end_col_offset)) for x in found]
 
 
 def doubled_escape_problems(rel: str, text: str) -> list[str]:
-    """A raw string with a doubled backslash before a regex letter (r"\\\\b", r"\\\\w", r"\\\\d", r"\\\\s"): in a raw
-    string that means a literal backslash, so the pattern never matches what it was written for. Python accepts it
-    and ruff and pyright don't flag it (Nov 21, task 70: academy_mine.py's topic pattern had r"\\\\b..." throughout,
-    so ALL-CAPS words like JSON never matched and the personal glossary dropped them, check (j), in four runs)."""
+    """A raw string used as a regex with a doubled backslash where a class was meant (r"\\\\b[A-Z]", r"\\\\w+"): a
+    literal backslash, so it never matches (Nov 21, task 70: JSON was dropped in four runs). Not a Windows or UNC
+    path, a replacement, or any string that isn't a pattern: flagged, those were "fixed" into broken code."""
     import io
     import tokenize
-    out = []
     try:
-        toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        spans = _pattern_spans(ast.parse(text))
+        toks = list(tokenize.generate_tokens(io.StringIO(text).readline)) if spans else []
     except (tokenize.TokenError, SyntaxError, IndentationError):
         return []
+    out = []
     for tok in toks:
         if tok.type != tokenize.STRING:
             continue
         prefix = re.match(r"[A-Za-z]*", tok.string).group(0).lower()
-        if "r" in prefix and (m := _DOUBLED.search(tok.string)):
+        if "r" not in prefix or not (m := _DOUBLED.search(tok.string)):
+            continue
+        at = (tok.start[0], len(tok.line[:tok.start[1]].encode("utf-8")))     # ast counts bytes
+        if any(a <= at < b for a, b in spans):
             out.append(f"{rel} line {tok.start[0]}: the raw string has {m.group(0)}, a doubled backslash: in a raw "
                        f"string that's a literal backslash, so the pattern never matches. Write \\{m.group(0)[-1]} "
                        "(one backslash) in a raw string")
@@ -2713,6 +2845,17 @@ def fix_files_judged(folder: Path, test: str, named: list[str], code: list[str],
     return named
 
 
+def outside_fixes(named: list[str], same: set[str], plan: dict) -> tuple[list[str], list[str]]:
+    """(the files a judged fix may change, the code files it may not): when a follow-up is narrowed to its lettered
+    fixes (plan["fixes"], scope_to_fixes), a code file those fixes keep the same isn't changed for an older failing
+    test; that needs its own follow-up (Nov 22, task 72: academy_readme.py was edited for test_rule_d_..., a sixth
+    file the request's three fixes never named)."""
+    if not plan.get("fixes"):
+        return named, []
+    out = [r for r in named if r in same and not _is_test(r)]
+    return [r for r in named if r not in out], out
+
+
 def py_import_problems(folder: Path, rels: list[str], stdlib_only: bool = False) -> list[str] | None:
     """Imports between a build's Python files, read with `ast` (nothing is run; review step 2, Nov 14).
     - `from X import a` where X is a file in the build: X must define a.
@@ -2824,6 +2967,25 @@ def numbered_items(change: str) -> dict[int, str]:
     for i, m in enumerate(marks):
         end = marks[i + 1].start() if i + 1 < len(marks) else len(change)
         items[int(m.group(1))] = change[m.start():end].strip()
+    return items or _plain_heading_items(change)
+
+
+_PLAIN_HEAD = re.compile(r"(?m)^[ \t]*(#{1,6})[ \t]+(\S.*?)[ \t]*$")
+_CHECKS_HEADING = re.compile(r"(?i)(?:the\s+)?checks?(?:\s*\([^)]*\))?[\s:.]*")
+
+
+def _plain_heading_items(change: str) -> dict[int, str]:
+    """A request with nothing numbered: its plain "## Fixes" / "## Changes" / "## Checks" headings, numbered in order,
+    each with its lines up to the next heading of the same level or higher. Other headings ("## Not covered") aren't
+    items (Nov 22, task 73: "## Fixes (files: ...)" and "## Checks" were read as no items at all, so no fix was
+    scoped, nothing was ticked off and no request test was written)."""
+    items: dict[int, str] = {}
+    for m in _PLAIN_HEAD.finditer(change):
+        if not (_FIX_HEADING.fullmatch(m.group(2)) or _CHECKS_HEADING.fullmatch(m.group(2))):
+            continue
+        level = len(m.group(1))
+        end = next((h.start() for h in _HEADING.finditer(change, m.end()) if len(h.group(1)) <= level), len(change))
+        items[len(items) + 1] = change[m.start():end].strip()
     return items
 
 
@@ -2871,12 +3033,18 @@ def _letter_lines(item: str) -> dict[str, str]:
     """Lettered checks that each start their own line, "(a) ...", "(b) ...", in an item with no "Checks:" line;
     from (a) on, in order, at least two (Nov 18, task 60: change 3 listed (a) to (g) that way, the checker answered
     3a to 3g, and as no check was known the whole change read as "not answered"). A line that runs on (not ended by
-    ";" or ".") takes the next lines until a blank line, a heading or a list mark."""
+    ";" or ".") takes the next lines until a blank line, a heading or a list mark.
+    Under a plain heading ("## Checks", not numbered) the letters may go on from the item before: (d), (e)... (Nov 22,
+    task 73: the fixes were (a)-(c) and the checks (d)-(i))."""
     out: dict[str, str] = {}
     key, open_ = "", False
+    plain = bool(re.match(r"[ \t]*#{1,6}[ \t]+\D", item))    # a paragraph per point: it runs on to a blank line
+    first = "" if plain else "a"
     for line in _split_letters(item):
         m = _LETTER_START.match(line)
-        if m and m.group(1) == chr(ord("a") + len(out)):
+        if m and not out and not first:
+            first = m.group(1)
+        if m and m.group(1) == chr(ord(first or "a") + len(out)):
             key, open_ = m.group(1), True
             out[key] = m.group(2)
         elif key and open_ and line.strip() and not re.match(r"[ \t]*(?:#|[-*][ \t]|\d{1,2}[.)]\s|\([a-z]\))",
@@ -2885,7 +3053,7 @@ def _letter_lines(item: str) -> dict[str, str]:
         else:
             open_ = False
             continue
-        open_ = not out[key].rstrip().endswith((";", "."))
+        open_ = plain or not out[key].rstrip().endswith((";", "."))
     if len(out) < 2:
         return {}
     return {k: re.sub(r"\s+", " ", v).strip(" ;.") for k, v in out.items()}
@@ -2937,10 +3105,112 @@ def quote_shown(written: dict[str, str], where: str, quote: str, test: bool = Fa
     return ""
 
 
+_INVISIBLE = re.compile("[­​-‏⁠-⁤﻿]")
+_CODE_EXT = (".py", ".json", ".ps1", ".psm1", ".cs", ".js", ".ts", ".toml", ".ini", ".cfg", ".xml", ".yaml", ".yml",
+             ".bat", ".cmd", ".sh", ".php", ".css", ".html")
+
+
+def added_invisible(rel: str, old: str, new: str) -> str:
+    """Why an edit is refused for putting invisible characters (zero-width spaces and the like) into a code file ('' when
+    it adds none). Nobody sees them when reading the code, and inside a name or a string they change what it does
+    (Nov 22, task 73: "READ\\u200bME" in academy_readme.py). Markdown and plain text aren't checked."""
+    if new == old or not rel.lower().endswith(_CODE_EXT):
+        return ""
+    more = len(_INVISIBLE.findall(new)) - len(_INVISIBLE.findall(old))
+    if more <= 0:
+        return ""
+    line = next((i for i, x in enumerate(new.splitlines(), 1) if _INVISIBLE.search(x)), 0)
+    return (f"it puts {more} invisible character{'s' if more != 1 else ''} (a zero-width space or the like) into the "
+            f"code, first on line {line}: nobody can see it when reading the code, and it can change what the code does")
+
+
+# a parameter that is a person's own on/off, opt-in or permission (enabled, opted_in, allowed, consent, ...)
+_FLAG_NAME = re.compile(r"(?i)^(?:is_|was_)?(?:enabled?|opt(?:ed)?_?in|allow(?:ed)?|consent(?:ed)?|permitted|"
+                        r"switched_on|turned_on|active|on)$")
+
+
+def _flag_checks(fn: ast.AST) -> list[str]:
+    """The on/off parameters a function returns or raises early on: `if not enabled: return`."""
+    params = {a.arg for a in fn.args.args + fn.args.kwonlyargs if _FLAG_NAME.match(a.arg)}
+    out = []
+    for n in ast.walk(fn):
+        if isinstance(n, ast.If) and n.body and isinstance(n.body[0], (ast.Return, ast.Raise)):
+            t = n.test
+            if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and isinstance(t.operand, ast.Name) \
+                    and t.operand.id in params:
+                out.append(t.operand.id)
+    return out
+
+
+def bypasses_flag(rel: str, old: str, new: str) -> str:
+    """Why an edit is refused for getting round a function's on/off check ('' when it doesn't): the function had
+    `if not enabled: return` (enabled, opted_in, allowed, consent...) and now doesn't, or has it with more conditions
+    added. Nov 22, task 77: to fit a test that called it wrongly, record() got "if not enabled and not (...)" and
+    recorded words with the personal glossary switched off. A flag renamed throughout, or a new function's own flag,
+    is fine; test files aren't checked."""
+    if new == old or not rel.lower().endswith(".py") or _is_test(rel):
+        return ""
+    try:
+        a, b = ast.parse(old), ast.parse(new)
+    except SyntaxError:
+        return ""
+    before = {n.name: n for n in ast.walk(a) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    after = {n.name: n for n in ast.walk(b) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for name, fn in before.items():
+        if name in after and _flag_checks(fn) and not _flag_checks(after[name]):
+            return (f"{name}() no longer stops early when its on/off setting is off ({', '.join(_flag_checks(fn))}): "
+                    "a person's own on/off is never got round to make a test pass; if a test calls it otherwise, "
+                    "the test is wrong")
+    return ""
+
+
+def removed_tests(old: str, new: str, change: str = "") -> list[str]:
+    """The tests an edit renames or takes out that the request doesn't plainly ask to ("rename test_x ...", "remove
+    test_x"). A test keeps its name, so a run can be compared with the last one (Nov 22, task 73: three locked tests in
+    test_request.py were renamed when nobody asked)."""
+    a, b = _func_nodes(old), _func_nodes(new)
+    if not a or not b and _breaks("x.py", old, new):
+        return []                                      # a file that doesn't parse: the parse check says so
+    verbs = r"(?:rename|remov|delet|drop|replac)\w*"
+    out = []
+    for n in sorted(x for x in a if x not in b):
+        name = re.escape(n)
+        if not re.search(rf"(?i)\b{verbs}\b{_SENT}\b{name}\b|\b{name}\b{_SENT}\b{verbs}\b", change or ""):
+            out.append(n)
+    return out
+
+
+def test_edit_refused(rel: str, old: str, new: str, change: str = "") -> str:
+    """Why an edit of a test file isn't kept ('' when it is): it no longer parses, takes out an assertion, renames or
+    removes a test nobody asked about, adds ways to skip, or makes a test check less. The fix rounds and the lettered
+    fixes had these guards; the first writing of a follow-up had none (Nov 22, task 73)."""
+    if new == old or not _is_test(rel):
+        return ""
+    why = _breaks(rel, old, new)
+    if why:
+        return why
+    try:
+        fewer = _assert_count(new) < _assert_count(old)
+    except SyntaxError:
+        fewer = False
+    if fewer:
+        return "it takes out an assertion"
+    gone = removed_tests(old, new, change)
+    if gone:
+        return (f"it renames or takes out {', '.join(gone)}, which nobody asked for: a test keeps its name, so the "
+                "runs can be compared")
+    return added_skips(old, new) or "; ".join(weakened_tests(old, new) + hollow_edit(old, new))
+
+
 def _breaks(rel: str, old: str, new: str) -> str:
-    """Why `new` no longer parses when `old` did ('' when it's fine, or old was broken too): Python and JSON."""
+    """Why `new` no longer parses when `old` did ('' when it's fine, or old was broken too): Python and JSON. Also
+    refused: invisible characters added to a code file (added_invisible)."""
     low = rel.lower()
-    if new == old or not (low.endswith(".py") or low.endswith(".json")):
+    if new == old:
+        return ""
+    if inv := added_invisible(rel, old, new) or bypasses_flag(rel, old, new):
+        return inv
+    if not (low.endswith(".py") or low.endswith(".json")):
         return ""
 
     def err(text: str) -> str:
@@ -3079,6 +3349,33 @@ def whole_within(paths: list[str], written: dict[str, str], text: str, tokens: f
     return out
 
 
+_ASK_ROOM = 8_000      # tokens of a split checklist ask that aren't whole files: the request, outlines, the question
+
+
+def step_ceiling(ctx, max_tokens: int) -> int:
+    """The most a step may be for the first provider in the switch order with a per-minute limit (its limit less the
+    reply's room), from the task's own provider chain (the same figure switching uses); 0 when there's none."""
+    first = getattr(getattr(ctx, "backend", None), "_first_ceiling", None)
+    try:
+        return int(first(max_tokens)) if callable(first) else 0
+    except Exception:                                  # noqa: BLE001  no figure: nothing is split
+        return 0
+
+
+def checklist_pieces(part: dict[int, str], subs: dict, rules: dict, tests: list[str], ceiling: int,
+                     messages_of) -> list[tuple[str | None, set[str] | None]]:
+    """How to ask about these items: [(None, None)] = one ask, as always. When that ask, made as small as a step can
+    be, is still over `ceiling` and the items have lettered checks or rules and there are test files: the change
+    itself first (its code files only), then the checks one test file at a time (Nov 23, task 78: one checklist ask
+    of 32,349 tokens + 4,000 reply fit no provider, so nothing was checked). `messages_of(want, test_files)` gives the
+    ask's messages."""
+    if not ceiling or not tests or not any(subs.get(n) or rules.get(n) for n in part):
+        return [(None, None)]
+    if worker_cloud.prompt_tokens(shrink_for_local(messages_of(None, None), ceiling)) <= ceiling:
+        return [(None, None)]
+    return [("change", set())] + [("checks", {t}) for t in tests]
+
+
 def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], items: dict[int, str],
                cap: int, log_path: Path | None = None, keep_path: Path | None = None) -> dict[int, tuple[str, str]]:
     """{item number: ("DONE" | "MISSING" | "NOT SAID", note)} for the numbered changes, from the files as they are.
@@ -3108,18 +3405,26 @@ def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], ite
     def in_test(key: str) -> bool:                      # lettered checks and rules are shown in a test
         return key[-1:].isalpha()
 
-    def ask(part: dict[int, str]) -> tuple[dict[str, tuple[str, str, str, str]], str]:
+    def messages_for(part: dict[int, str], want: str | None = None,
+                     test_files: set[str] | None = None) -> tuple[list[dict], list[str]]:
+        """The ask for these items. `want`: None = the change and its lettered checks together (as always);
+        "change" = only the change itself, against its code files; "checks" = only the lettered checks and rules,
+        against `test_files` (Nov 23, task 78: one ask read both test files whole and fit no provider's minute)."""
         lines = []
         for n in part:
-            lines.append(f"{n}: DONE - file: `the exact line from that file that does it`   (or {n}: MISSING - "
-                         "the file and what's missing)")
-            lines += [f"{n}{k}: DONE - test file: `the exact line, inside a test_ function, that checks ({k})`"
-                      for k in subs[n]]
-            lines += [f"{n}{k}: DONE - test file: `the exact line, inside a test_ function, that checks this rule: "
-                      f"{r}`   (or {n}{k}: MISSING - no test checks it)" for k, r in rules[n].items()]
-        named = {r for n in part for r in _names(part[n], [{"path": x} for x in code], stems=True)}
-        test_read = set(tests) if any(subs[n] for n in part) else set()
-        if not named:          # an item that names no file is looked for in the files this version changes, read whole
+            if want != "checks":
+                lines.append(f"{n}: DONE - file: `the exact line from that file that does it`   (or {n}: MISSING - "
+                             "the file and what's missing)")
+            if want != "change":
+                lines += [f"{n}{k}: DONE - test file: `the exact line, inside a test_ function, that checks ({k})`"
+                          for k in subs[n]]
+                lines += [f"{n}{k}: DONE - test file: `the exact line, inside a test_ function, that checks this "
+                          f"rule: {r}`   (or {n}{k}: MISSING - no test checks it)" for k, r in rules[n].items()]
+        named = {r for n in part for r in _names(part[n], [{"path": x} for x in code], stems=True)} \
+            if want != "checks" else set()
+        test_read = set(test_files) if test_files is not None else set(tests) if any(subs[n] for n in part) \
+            else set()
+        if not named and want != "checks":   # an item that names no file: the files this version changes, read whole
             # (Nov 19, task 64: "Rule: what counts as a topic" named none, academy_readme.py reached the checker as an
             # outline, and it reported "the file contains only an outline", so every round chased a miss that wasn't)
             changed = [f["path"] for f in plan.get("files", []) if f.get("change") not in ("same", None)
@@ -3127,9 +3432,20 @@ def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], ite
             named = whole_within(changed, written, "\n".join(part.values()),
                                  _CHECK_WHOLE - sum(len(written[t]) for t in test_read) // 3.5
                                  - len(p["request"]) // 3.5)
+        if want == "change" and ceiling and len(named) > 1:
+            # the change itself, split off: its named files whole only within the first provider's minute (less room
+            # for the rest of the ask), those most about the item first (task 78: item 1 named both test files)
+            named = whole_within(sorted(named), written, "\n".join(part.values()), ceiling - _ASK_ROOM)
         read = sorted(named | test_read)
+        # a split ask: only the files it reads are whole, the rest outlines, so a file the item names but this ask
+        # isn't about (the other test file) doesn't stay whole (Nov 23: replaying task 78, both test files stayed
+        # whole in every split ask, ~31,000 tokens each)
+        shown = files if want is None else "\n\n".join(
+            f"--- {path} ---\n{written[path][:cap]}" if path in read else
+            f"--- {path} --- (outline only: its names and signatures; the whole file is in the build)\n"
+            + outline(path, written[path]) for path in code)
         msgs = [{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": f"The project: {redact(p['request'])}\n\nIts files now:\n\n{files}"},
+                {"role": "user", "content": f"The project: {redact(p['request'])}\n\nIts files now:\n\n{shown}"},
                 {"role": "user", "content":
                  "These changes were asked for:\n\n" + redact("\n\n".join(part.values())) +
                  "\n\nCheck the files above, not the request" + (f" (read {', '.join(read)} in full)" if read else "")
@@ -3137,6 +3453,11 @@ def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], ite
                  "\n\nA DONE must quote one exact line copied from the file, in backticks; the quote is looked up "
                  "in the file, and a DONE whose quote isn't there counts as missing. A lettered check is DONE only "
                  "when a test really checks it. If you can't quote it, it's MISSING. " + CHECKLIST_JSON_HINT}]
+        return msgs, read
+
+    def ask(part: dict[int, str], want: str | None = None,
+            test_files: set[str] | None = None) -> tuple[dict[str, tuple[str, str, str, str]], str]:
+        msgs, read = messages_for(part, want, test_files)
         # room for models that think first (Nov 14, task 38: 1,500 left no ticks for 8 items, so all 8 read as
         # missing); one more ask when none can be read
         with worker_shared.answer_shape(CHECKLIST_SCHEMA):
@@ -3177,11 +3498,33 @@ def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], ite
         got.update({key: ("DONE", w, q, "") for key, (w, q) in pr.items()})
         replies.append(f"{n}: DONE (not asked again: the same item, and its {len(pr)} quoted line"
                        f"{'s are' if len(pr) != 1 else ' is'} still in the files)")
+    ceiling = step_ceiling(ctx, 4000)
+    asks = 0
     for part in parts:
-        g, r = ask(part)
-        got.update({k: v for k, v in g.items() if k.rstrip("abcdefghijklmnopqrstuvwxyz").isdigit()
-                    and int(k.rstrip("abcdefghijklmnopqrstuvwxyz")) in part})
-        replies.append(r)
+        pieces = checklist_pieces(part, subs, rules, tests, ceiling,
+                                  lambda want, tf, part=part: messages_for(part, want, tf)[0])
+        if len(pieces) > 1:
+            steps.info("Checking item%s %s in %d smaller asks (the change itself, then its checks one test file at a "
+                       "time), so each fits the first provider's minute (about %s tokens).", "s" if len(part) > 1
+                       else "", ", ".join(map(str, part)), len(pieces), f"{ceiling:,}")
+        for want, tf in pieces:
+            if ceiling and len(pieces) > 1:
+                size = worker_cloud.prompt_tokens(shrink_for_local(messages_for(part, want, tf)[0], ceiling))
+                if size > ceiling:
+                    steps.info("One of these asks is still about %s tokens, over the first provider's minute (about "
+                               "%s): it goes on to the next provider in the order.", f"{size:,}", f"{ceiling:,}")
+            g, r = ask(part, want, tf)
+            asks += 1
+            for k, v in g.items():
+                num = k.rstrip("abcdefghijklmnopqrstuvwxyz")
+                if not num.isdigit() or int(num) not in part:
+                    continue
+                if want == "change" and k != num or want == "checks" and k == num:
+                    continue                            # only what this ask was for
+                # a check may be in either test file: a DONE from one ask wins over a MISSING from another
+                if k not in got or v[0] == "DONE" and got[k][0] != "DONE":
+                    got[k] = v
+            replies.append(r)
 
     def proof(key: str, test: bool) -> tuple[str, str]:
         """("DONE", "") when said and shown; ("MISSING", why) else; ("NOT SAID", "") when not answered."""
@@ -3235,7 +3578,7 @@ def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], ite
             pass
     if log_path is not None:                            # kept for review: what the checklist said, each round
         with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(f"=== checklist ({len(got)} lines read, {len(parts)} ask{'s' if len(parts) != 1 else ''}) "
+            fh.write(f"=== checklist ({len(got)} lines read, {asks} ask{'s' if asks != 1 else ''}) "
                      "===\n" + "\n\n--- next item ---\n\n".join(replies)
                      + "\n\n--- after looking up the quotes ---\n" + "\n".join(shown) + "\n\n")
     return out
@@ -3395,15 +3738,46 @@ SIDES = ("test", "code", "both")
 _VERDICT = re.compile(r"(?im)^\W*(TEST|CODE|BOTH)\b[^\n]*(?:\n+[*_ ]*because[*_ ]*:?[*_ ]*\s*(.+))?")
 
 
+def called_signatures(test_src: str, code: dict[str, str]) -> str:
+    """How each function of the build that the test calls is defined: its `def` line and its docstring's first
+    paragraph, so the judge sees how it's meant to be called (Nov 22, task 77: tests called record("unknownterm", [],
+    None, False) though it takes (path, entries, lesson, enabled); the judge, shown only the first 6,000 characters of
+    each file, said "code", and the fix rounds made record() take that call and ignore its on/off flag)."""
+    try:
+        called = {n.func.id if isinstance(n.func, ast.Name) else n.func.attr
+                  for n in ast.walk(ast.parse(test_src)) if isinstance(n, ast.Call)
+                  and isinstance(n.func, (ast.Name, ast.Attribute))}
+    except SyntaxError:
+        return ""
+    out = []
+    for rel, text in code.items():
+        if _is_test(rel) or not rel.lower().endswith(".py"):
+            continue
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in called:
+                doc = (ast.get_docstring(n) or "").split("\n\n")[0].strip()
+                out.append(f"{rel}: def {n.name}({ast.unparse(n.args)})" + (f"\n    \"{doc}\"" if doc else ""))
+    return "\n".join(out)
+
+
 def _judge_messages(request: str, test: str, test_src: str, failure: str, code: dict[str, str]) -> list[dict]:
     shown = "\n\n".join(f"--- {r} ---\n{t[:6000]}" for r, t in code.items())
+    sigs = called_signatures(test_src, code)
     return [{"role": "system", "content": SYSTEM},
             {"role": "user", "content":
              "The request (it decides who's right):\n\n" + redact(request) + "\n\nThis test has failed in several "
              f"test runs in a row:\n```python\n{test_src}\n```\n\nHow it fails (on Windows 11):\n```\n{failure[-2500:]}"
-             f"\n```\n\nThe code it tests:\n\n{shown}"},
+             + (f"\n```\n\nHow each function it calls is defined:\n```\n{sigs}" if sigs else "")
+             + f"\n```\n\nThe code it tests:\n\n{shown}"},
             {"role": "user", "content":
-             "Which one is wrong, judged only against the request's own words? Answer TEST when the test expects "
+             "Which one is wrong, judged only against the request's own words? Answer TEST when the test calls a "
+             "function differently from how it's defined above (other arguments, in another order, or of another "
+             "kind): the request asks for what the function does, never for a new way to call it. Answer TEST when "
+             "the test expects "
              "something the request doesn't ask for, or can't be true here (for example a path written with / where "
              "Windows gives \\, a value the request never names, a setup that doesn't match the request's example). "
              "A check's conditions are part of its setup (\"with none of these in the glossary\", \"with X in "
@@ -3540,7 +3914,7 @@ def request_conflicts(ctx, job_id: int, request: str) -> list[str]:
     try:
         with worker_shared.answer_shape(CONFLICTS_SCHEMA):
             data = _json_reply(ctx.chat(msgs, 1500)) or {}
-    except (BudgetOut, TooLongForLocal):
+    except (BudgetOut, TooLongForLocal, worker_backend.Stopped):    # a cancel is never "no conflicts" (Nov 21)
         raise
     except Exception:
         return []
@@ -3581,6 +3955,65 @@ def uncovered_checks(checks: list[str], tests_src: str) -> list[str]:
     return [c for c in checks if _plain(c.split(": ", 1)[-1])[:60] not in have]
 
 
+# a check about the test run itself, not about the program: no unit test can answer it, The Smithy's Sandbox runs can
+# (Nov 22, task 76: tests written for "the full test run shows no test that passed on task 72 failing now" and "appear
+# in the runner's list of tests" ran the whole suite inside a test and broke on unittest's own objects)
+_RUN_CHECK = re.compile(r"(?i)\b(?:(?:full|whole) test run|test runner|runner'?s list of tests|no test that passed\b|"
+                        r"checks? \(?[a-z]\)? to \(?[a-z]\)? of the earlier\b[^.]*\bstill pass)")
+_LISTED_CHECK = re.compile(r"(?i)\brunner'?s list\b|\btest runner\b|\bappear in the (?:list|run)\b")
+
+
+def is_run_check(check: str) -> bool:
+    """A "2i: text" check about the test run itself (answered by run_check_answers, never written as a test)."""
+    return bool(_RUN_CHECK.search(check.split(": ", 1)[-1]))
+
+
+def run_check_answers(checks: list[str], failing_now: set[str], parent_folder: Path | None,
+                      failing_then: set[str] | None, folder: Path, ran: bool) -> list[str]:
+    """Each check about the test run, answered from the Sandbox runs: "runs/appears in the runner's list" by the
+    tests hidden inside another test in the earlier version that now run on their own (and pass); anything else by
+    the earlier version's passing tests that fail now. Not answered when the tests didn't run or the earlier version's
+    last run isn't known (never answered on a guess)."""
+    out: list[str] = []
+    known = ran and failing_then is not None and parent_folder is not None
+    hidden_then: set[str] = set()
+    hidden_now: set[str] = set()
+    if known:
+        for base, into in ((Path(parent_folder), hidden_then), (Path(folder), hidden_now)):
+            for f in base.rglob("*.py"):
+                if smithy_sandbox.is_test(f.name):
+                    into |= _nested_tests(f.read_text(encoding="utf-8", errors="replace"))
+    for c in checks:
+        key, _, text = c.partition(": ")
+        if not known:
+            why = "the tests didn't run" if not ran else "the earlier version's test run isn't known"
+            out.append(f"{key} not answered: {why}. ({text[:120]})")
+            continue
+        if _LISTED_CHECK.search(text):
+            moved = sorted(hidden_then - hidden_now)
+            bad = sorted((hidden_then & hidden_now) | (set(moved) & failing_now))
+            out.append(f"{key} {'passed' if moved and not bad else 'FAILED'} (from the Sandbox run): "
+                       + (f"now run on their own: {', '.join(moved)}" if moved else "no test that was hidden now runs")
+                       + (f"; still hidden or failing: {', '.join(bad)}" if bad else "") + ".")
+            continue
+        # a test hidden inside another one never ran, so it didn't pass before
+        broke = sorted(failing_now & (protected_tests(parent_folder, failing_then) - hidden_then))
+        out.append(f"{key} {'FAILED' if broke else 'passed'} (from the Sandbox run against the earlier version's): "
+                   + (f"these passed before and fail now: {', '.join(broke)}." if broke else
+                      "no test that passed before fails now."))
+    return out
+
+
+def _own_dedent(lines: list[str]) -> str:
+    """The lines less the first line's own indentation, taken only from lines that start with it; a line further left
+    (a long text continued at the margin, inside brackets) stays as it is. textwrap.dedent removed nothing when any
+    line sat further left (Nov 22, task 72: four corrections came back four spaces too deep and were refused, and one
+    in that state can hide inside the test above it)."""
+    first = lines[0] if lines else ""
+    pad = first[:len(first) - len(first.lstrip())]
+    return "\n".join(x[len(pad):] if x.startswith(pad) else x for x in lines)
+
+
 def corrected_funcs(reply: str, names: set[str]) -> tuple[dict[str, str], list[str]]:
     """From a model's reply: ({test name: its source, dedented}, the top-level import lines), for the named tests only;
     ({}, []) when the reply doesn't parse."""
@@ -3594,7 +4027,7 @@ def corrected_funcs(reply: str, names: set[str]) -> tuple[dict[str, str], list[s
     for n in ast.walk(tree):
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names and n.name not in funcs:
             start = min([d.lineno for d in n.decorator_list] + [n.lineno])
-            funcs[n.name] = textwrap.dedent("\n".join(lines[start - 1:n.end_lineno]))
+            funcs[n.name] = _own_dedent(lines[start - 1:n.end_lineno])
     imports = [ast.get_source_segment(body, n) or "" for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
     return funcs, [i for i in imports if i]
 
@@ -3618,6 +4051,231 @@ def replace_funcs(text: str, funcs: dict[str, str], imports: list[str] = ()) -> 
         last = max([n.end_lineno for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))] or [0])
         lines[last:last] = missing
     return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+_EXACT = {"assertEqual", "assertEquals", "assertListEqual", "assertDictEqual", "assertSetEqual", "assertTupleEqual",
+          "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertIs", "assertIsNone"}
+_VAGUE = {"assertTrue", "assertFalse", "assertIsNotNone", "assertIsInstance", "assertNotEqual", "assertIsNot"}
+_ONE_ARG = {"assertTrue", "assertFalse", "assertIsNone", "assertIsNotNone"}
+_SAYS_TRUE = {"startswith", "endswith", "exists", "is_file", "is_dir", "issubset", "issuperset"}
+
+
+def _checks_in(fn: ast.AST) -> list[ast.AST]:
+    return [n for n in ast.walk(fn) if isinstance(n, ast.Assert) or (
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr.startswith("assert"))]
+
+
+def _check_parts(check: ast.AST) -> tuple[int, list[ast.AST]]:
+    """(how exact a check is: 2 an exact value, 1 contains or compares, 0 only truthy; what it compares)"""
+    if isinstance(check, ast.Call):
+        name = check.func.attr
+        if name not in ("assertTrue", "assertFalse"):
+            return (2 if name in _EXACT else 0 if name in _VAGUE else 1), check.args[:1 if name in _ONE_ARG else 2]
+        said, positive = (check.args[0] if check.args else None), name == "assertTrue"
+    else:
+        said, positive = check.test, True
+    if isinstance(said, ast.Compare) and len(said.ops) == 1:
+        exact = isinstance(said.ops[0], (ast.Eq, ast.Is) if positive else (ast.NotEq, ast.IsNot))
+        return (2 if exact else 1), [said.left, *said.comparators]
+    told = isinstance(said, ast.Call) and isinstance(said.func, ast.Attribute) and said.func.attr in _SAYS_TRUE
+    return (1 if told else 0), [said] if said is not None else []
+
+
+def _program_calls(tree: ast.AST, fn: ast.AST) -> set[str]:
+    """The program's own functions this test calls (imported into the file, not Python's own modules)."""
+    funcs, mods = {}, set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module and n.module.split(".")[0] not in sys.stdlib_module_names:
+            funcs.update({a.asname or a.name: a.name for a in n.names})
+        elif isinstance(n, ast.Import):
+            mods.update((a.asname or a.name).split(".")[0] for a in n.names
+                        if a.name.split(".")[0] not in sys.stdlib_module_names)
+    out = set()
+    for n in ast.walk(fn):
+        if not isinstance(n, ast.Call):
+            continue
+        if isinstance(n.func, ast.Name) and n.func.id in funcs:
+            out.add(funcs[n.func.id])
+        elif isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name):
+            if n.func.value.id in mods or n.func.value.id in funcs:
+                out.add(n.func.attr)
+    return out
+
+
+def _trivial(check: ast.AST, fn: ast.AST) -> str:
+    """Why this one check can't fail ('' when it can)."""
+    _, parts = _check_parts(check)
+    if parts:
+        fixed = []
+        for x in parts:
+            try:
+                fixed.append(ast.literal_eval(x))
+            except (ValueError, TypeError, SyntaxError):
+                break
+        if len(fixed) == len(parts):
+            return "it checks only fixed values, so it can't fail"
+    for n in ast.walk(check):
+        if isinstance(n, ast.BoolOp) and isinstance(n.op, ast.Or) and any(
+                isinstance(v, ast.Constant) and v.value for v in n.values):
+            return "it has an `or` that is always true"
+    if len(parts) == 2:
+        a, b = map(ast.dump, parts)
+        if a == b:
+            return "it compares a value with itself"
+        for name, other in ((parts[0], b), (parts[1], a)):
+            if isinstance(name, ast.Name):
+                sets = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == name.id for t in n.targets)]
+                if len(sets) == 1 and ast.dump(sets[0]) == other:
+                    return "it compares a value with itself"
+        if isinstance(parts[0], ast.Constant) and parts[0].value == "" and isinstance(check, ast.Call) \
+                and check.func.attr == "assertIn":
+            return "everything contains an empty text, so it can't fail"
+    return ""
+
+
+def _ways_round(fn: ast.AST) -> dict[str, int]:
+    """How often a test has each way of getting round its own checks."""
+    out: collections.Counter = collections.Counter()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Return):
+            out["a return"] += 1
+        elif isinstance(n, ast.Try) and n.handlers and _checks_in(n):
+            out["a try/except round a check"] += 1
+        elif isinstance(n, ast.With) and _checks_in(n) and any("suppress" in ast.unparse(i.context_expr)
+                                                              for i in n.items):
+            out["a check whose failure is silenced"] += 1
+        elif isinstance(n, (ast.If, ast.While)) and _checks_in(n):
+            out["a check that only runs sometimes"] += 1
+        elif isinstance(n, ast.For) and _checks_in(n) and isinstance(n.iter, (ast.List, ast.Tuple)) and not n.iter.elts:
+            out["a loop over nothing"] += 1
+    return out
+
+
+def hollow_change(old_tree: ast.AST, old_fn: ast.AST, new_fn: ast.AST) -> str:
+    """Why a changed test no longer tests what it tested ('' when it still does); no model."""
+    old_checks, new_checks = _checks_in(old_fn), _checks_in(new_fn)
+    if not old_checks:
+        return ""
+    if not new_checks:
+        return "it has no check left"
+    was = {ast.dump(c) for c in old_checks}
+    for c in new_checks:
+        if ast.dump(c) not in was and (why := _trivial(c, new_fn)):
+            return why
+    before = _ways_round(old_fn)
+    for what, n in _ways_round(new_fn).items():
+        if n > before[what]:
+            return f"it adds {what}"
+    called = _program_calls(old_tree, old_fn)
+    for n in ast.walk(new_fn):
+        stood_in = set()
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            stood_in = {n.id}
+        elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
+            stood_in = {n.attr}
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not new_fn:
+            stood_in = {n.name}
+        elif isinstance(n, ast.Call) and re.search(r"\b(?:patch|setattr)\b", ast.unparse(n.func)):
+            stood_in = {str(a.value).split(".")[-1] for a in n.args if isinstance(a, ast.Constant)}
+        if stood_in & called:
+            return f"it puts a stand-in in place of {', '.join(sorted(stood_in & called))}, which it tests"
+    lost = called - _program_calls(old_tree, new_fn)
+    if lost:
+        return f"it no longer calls {', '.join(sorted(lost))}, which it tested"
+    old_levels, new_levels = [[_check_parts(c)[0] for c in cs] for cs in (old_checks, new_checks)]
+    for least, said in ((2, "exact values"), (1, "real comparisons")):
+        if sum(x >= least for x in new_levels) < sum(x >= least for x in old_levels):
+            return f"it checks fewer {said} than before"
+    return ""
+
+
+def _tests_by_place(tree: ast.AST) -> dict[tuple[str, str], ast.AST]:
+    """(class, name) -> each test, so two tests with one name in two classes are two tests."""
+    out = {}
+    todo = [("", n) for n in ast.iter_child_nodes(tree)]
+    while todo:
+        where, n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if n.name.startswith("test"):
+                out[(where, n.name)] = n
+            continue
+        inner = f"{where}.{n.name}" if isinstance(n, ast.ClassDef) else where
+        todo += [(inner, c) for c in ast.iter_child_nodes(n)]
+    return out
+
+
+def _without_hidden_tests(fn: ast.AST) -> ast.AST:
+    """A copy of a test less any `def test...` hidden inside it: a hidden test never runs, and it's a test of its own,
+    so what it calls isn't what the outer test tests (Nov 22, task 74: moving two hidden tests out of
+    test_rule_g_glossary_enabled_flag read as "it no longer calls detect" and every try at fix (b) was refused)."""
+    out = copy.deepcopy(fn)
+    for n in ast.walk(out):
+        for field in ("body", "orelse", "finalbody", "handlers"):
+            stmts = getattr(n, field, None)
+            if isinstance(stmts, list):
+                kept = [s for s in stmts if not (isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                                 and s.name.startswith("test"))]
+                setattr(n, field, kept or [ast.Pass()])
+    return out
+
+
+def changed_test_pairs(old: str, new: str) -> list[tuple[str, ast.AST, ast.AST | None]]:
+    """(name, as it was, as it is or None when it's gone) for every test an edit changed, each without the tests
+    hidden inside it (hidden_tests refuses an edit that hides one)."""
+    try:
+        was, now = _tests_by_place(ast.parse(old)), _tests_by_place(ast.parse(new))
+    except SyntaxError:
+        return []
+    was = {k: _without_hidden_tests(v) for k, v in was.items()}
+    now = {k: _without_hidden_tests(v) for k, v in now.items()}
+    return [(key[1], a, now.get(key)) for key, a in sorted(was.items())
+            if key not in now or ast.dump(a) != ast.dump(now[key])]
+
+
+def _nested_tests(text: str) -> set[str]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    out = set()
+    for f in ast.walk(tree):
+        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out |= {n.name for n in ast.walk(f) if n is not f
+                    and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")}
+    return out
+
+
+def hidden_tests(old: str, new: str) -> list[str]:
+    """Tests the edit put inside another function, where they never run (a helper inside a test, or a test already
+    there before, isn't counted). Nov 22, task 72: two new tests sat inside test_rule_g_glossary_enabled_flag, so
+    they never ran, and nothing said so."""
+    return sorted(_nested_tests(new) - _nested_tests(old))
+
+
+def hollow_edit(old: str, new: str) -> list[str]:
+    """Why each test an edit changed no longer tests what it tested (none: [])."""
+    out = [f"{n}: it sits inside another function, so it never runs" for n in hidden_tests(old, new)]
+    pairs = changed_test_pairs(old, new)
+    if not pairs:
+        return out
+    tree = ast.parse(old)
+    for name, was, now in pairs:
+        why = ("it's gone" if _checks_in(was) else "") if now is None else hollow_change(tree, was, now)
+        if why:
+            out.append(f"{name}: {why}")
+    return out
+
+
+def review_change(ctx, request: str, name: str, old: str, new: str) -> str:
+    """Why a changed test may not stay ('' when a strong model finds it checks the same against the request).
+    No review, no change: it fails closed."""
+    got = review_test(ctx, request, name, new, old, float(ctx.cfg.get("rewrite_min_model_b", 70) or 0))
+    if not got:
+        return "it couldn't be reviewed against the request"
+    if got[0] == "weaker":
+        return "the review found it checks less" + (f" ({got[1][:140]})" if got[1] else "")
+    return ""
 
 
 def imports_needed(text: str, funcs: dict[str, str], imports: list[str]) -> list[str]:
@@ -3651,23 +4309,33 @@ def imports_needed(text: str, funcs: dict[str, str], imports: list[str]) -> list
     return out
 
 
-def keep_good_corrections(before: str, funcs: dict[str, str], imports: list[str],
-                          problems_of) -> tuple[str, list[str], list[str]]:
+def keep_good_corrections(before: str, funcs: dict[str, str], imports: list[str], problems_of,
+                          review=None) -> tuple[str, list[str], list[str]]:
     """(the test file, the tests corrected, why each other wasn't). Each correction stands or falls on its own: kept
-    unless it takes out an assertion, adds a skip, checks less, or adds a build problem. All at once when that adds
-    none, else one by one (Nov 21, task 71: 13 corrections were refused whole for build problems some of them had)."""
+    only if it still tests what it tested (hollow_change), `review(name, old, new)` finds nothing weaker (no review:
+    not kept), and it adds no build problem. A name two tests share is never replaced: both would be overwritten
+    (Nov 21: assertTrue(True) was kept as a correction)."""
+    tree = ast.parse(before)
     nodes = _func_nodes(before)
+    named = collections.Counter(n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
     good, refused = {}, []
     for name, src in funcs.items():
         if name not in nodes:
             continue
+        if named[name] > 1:
+            refused.append(f"{name} ({named[name]} tests have that name)")
+            continue
         old = textwrap.dedent(ast.get_source_segment(before, nodes[name]) or "")
         try:
             why = ("it takes out an assertion" if _assert_count(old) > _assert_count(src) else added_skips(old, src))
-            if not why and weakened_tests(before, replace_funcs(before, {name: src}, imports_needed(before, {name: src},
-                                                                                                    imports))):
-                why = "it checks less than before"
-        except SyntaxError:
+            if not why:
+                after = replace_funcs(before, {name: src}, imports_needed(before, {name: src}, imports))
+                why = ("it checks less than before" if weakened_tests(before, after)
+                       else "it would sit inside another function, so it never runs" if hidden_tests(before, after)
+                       else hollow_change(tree, nodes[name], _func_nodes(after)[name]))
+            if not why:
+                why = review(name, old, src) if review else "nothing reviewed it against the request"
+        except (SyntaxError, KeyError):
             why = "it doesn't parse"
         if why:
             refused.append(f"{name} ({why})")
@@ -3794,7 +4462,7 @@ def _test_counts(output: str) -> tuple[int, int] | None:
 
 
 def _benchmarks(job_id: int, hist: Path | None, problems: list[str], sandbox: dict, left: list[str],
-                seconds: float) -> str:
+                seconds: float, course=None) -> str:
     events = smithy_diagnose.read(hist)
     checks = [e for e in events if e.get("kind") == "check"]
     first_clean = bool(checks) and not checks[0].get("missing") and not checks[0].get("problems")
@@ -3808,6 +4476,10 @@ def _benchmarks(job_id: int, hist: Path | None, problems: list[str], sandbox: di
     row = {"ts": round(time.time()), "task": job_id, "clean": not left, "safety": "passed" if not unsafe else "failed",
            "first_check_clean": first_clean, "first_tests": first_tests, "checks_this_run": this_run,
            "request_tests": list(req) if req else None, "task_tokens": tokens, "check_seconds": round(seconds)}
+    if course is not None:                     # the scorecard's numbers (Nov 23)
+        row.update(course.row(failing_names(sandbox)))
+        row["guards"] = sum(1 for e in events if e.get("kind") == "fix" and e.get("kept") is False
+                            or e.get("kind") in ("best_restored", "unrequested_reverted", "course_drift"))
     if job_id:
         try:
             with (SMITHY.results_dir / BENCHMARKS_LOG).open("a", encoding="utf-8") as f:
@@ -3822,6 +4494,27 @@ def _benchmarks(job_id: int, hist: Path | None, problems: list[str], sandbox: di
             + (f"; request tests {req[0] - req[1]} of {req[0]} passed" if req else "")
             + f"; {tokens:,} cloud tokens for the task so far; {round(seconds / 60, 1)} minutes of checks"
             + ("; checks clean." if not left else "; NOT clean yet."))
+
+
+def scorecard_text(last: int = 6) -> str:
+    """`smithy.py scorecard`: the benchmarks log, the last tasks of each project, with a plain trend (Nov 23)."""
+    rows = []
+    try:
+        for line in (SMITHY.results_dir / BENCHMARKS_LOG).read_text(encoding="utf-8").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    except OSError:
+        pass
+
+    def project_of(task: int) -> str:
+        try:
+            root = _root_of(task)
+            return f"Project started by task {root} ({_plan_name(root) or 'no plan name'})"
+        except Exception:
+            return f"task {task}"
+    return smithy_course.scorecard(rows, project_of, last)
 
 
 _TOKENS_SO_FAR = re.compile(r"; [\d,]+ cloud tokens for the task so far;")
@@ -3878,6 +4571,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
         """The build problems in this one file as it is on disk (unused code aside)."""
         try:
             found = build_problems(folder, code, stdlib_only, net_ok)[0]
+        except worker_backend.Stopped:                   # cancelled (say, while held for a call): not a checker's fault
+            raise
         except Exception:                                # a checker that can't run says nothing here
             return []
         return [x for x in found if x.startswith(f"{rel} line") and not _DEAD_CODE.match(x)]
@@ -3896,6 +4591,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
             before = build_problems(folder, code, stdlib_only, net_ok)[0]
             path.write_text(new, encoding="utf-8")
             after = build_problems(folder, code, stdlib_only, net_ok)[0]
+        except worker_backend.Stopped:
+            raise
         except Exception:
             return ""
         finally:
@@ -3912,12 +4609,13 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                + "; ".join(added[:6])
 
     request_text = "\n".join(items.values()) or p.get("change") or p.get("request", "")
-    locked: set[str] = set()          # tests that failed in several Sandbox runs in a row: test fixes leave them be
-    # the request's own tests the request itself asks to change: a fix may change them (other guards still apply)
+    # the strategic self-checks (the user, Nov 23): each round measured against the yardstick written with the plan
+    course = smithy_course.Course((smithy_course.load(SMITHY.results_dir, job_id) if job_id else None)
+                                  or smithy_course.yardstick(p, plan, p.get("request", ""), earlier, None))
+    locked: set[str] = set()         # tests that failed in several Sandbox runs in a row: test fixes leave them be
+    # the request's own tests the request itself asks to change: only the guarded step before the fix rounds corrects
+    # them, and the judge is told (fix rounds change one only when it's judged wrong, with a review)
     retest = request_retests(p.get("change") or p.get("request", ""))
-
-    def _retest_ok(rel: str, name: str) -> bool:
-        return rel == REQUEST_TESTS and ("*" in retest or name in retest)
     asked_tokens = {a or b for a, b in re.findall(r"\"([^\"\n]{2,80})\"|`([^`\n]{2,80})`", request_text)}
     request_words = set(re.findall(r"[a-z_][a-z0-9_]*", request_text.lower()))
 
@@ -3946,7 +4644,7 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
             # task 57: `self.assertGreaterEqual(len(result["topics"]), 1)` commented out, and the test passed
             why.append(f"it removes {fewer} assertion{'s' if fewer != 1 else ''} (a check is corrected, never "
                        "taken out or commented out)")
-        changed = [n for n in _changed_tests(old, new, locked) if not _retest_ok(rel, n)]
+        changed = _changed_tests(old, new, locked)
         if changed:
             # task 57: test_write_query_... failed 4 runs in a row, then its folder was narrowed so it passed
             why.append(f"it changes {', '.join(changed)}, which failed in several test runs in a row and is locked: "
@@ -3958,6 +4656,7 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
             why.append("it adds field(s) the request never names: " + ", ".join(f'"{k}"' for k in added[:4])
                        + " (a test checks the request, not what the code happens to want)")
         why += weakened_tests(old, new)                 # Nov 18, task 60: one field instead of the saved entry
+        why += hollow_edit(old, new)                    # Nov 21: assertTrue(True), a value compared with itself
         why += copied_tests(old, new)                   # Nov 18, task 60: test_rule_a copied an existing test
         # a test the edit changes may not look for words inside a whole text (task 60: "i" matched "id")
         try:
@@ -3969,8 +4668,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
         return "; ".join(why)
 
     def _weaker_correction(rel: str, old: str, new: str) -> str:
-        """A test judged wrong whose correction a strong model finds weaker than before, against the request ('' when
-        it isn't, or no strong model is free). Asked only once the guards without a model have passed."""
+        """A test judged wrong whose correction a strong model finds weaker than before, or can't review (no review,
+        no change; Nov 21). Asked only once the guards without a model have passed."""
         if new == old or not _is_test(rel):
             return ""
         why = []
@@ -3980,7 +4679,9 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                 continue
             got = review_test(ctx, request_text, n, ast.unparse(after), ast.unparse(before),
                               float(ctx.cfg.get("rewrite_min_model_b", 70) or 0))
-            if got and got[0] == "weaker":
+            if not got:
+                why.append(f"its correction of {n} couldn't be reviewed against the request, so it isn't kept")
+            elif got[0] == "weaker":
                 why.append(f"its correction of {n} checks less than the request asks"
                            + (f" ({got[1]})" if got[1] else "") + ". " + CORRECT_RIGHT)
         return "; ".join(why)
@@ -3993,8 +4694,7 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
             names = {n.name for n in ast.walk(ast.parse(old)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         except SyntaxError:
             return ""                                  # it didn't parse before: the parse check says so
-        changed = [n for n in _changed_tests(old, new, names) if n not in wrong_tests   # changed or removed,
-                   and not _retest_ok(rel, n)]                     # unless the request asks for it to change
+        changed = [n for n in _changed_tests(old, new, names) if n not in wrong_tests]   # changed or removed
         if changed:
             # a test that can't run (a build problem on its own lines, such as a call missing arguments) may be
             # fixed there; the guards against weakening a test still apply (Nov 18, task 60)
@@ -4022,7 +4722,7 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
             return "", []
         free = set(wrong_tests) | broken_tests(old, rel, _own_problems(rel))
         held = {n for n in _changed_tests(old, new, names) if n not in free
-                and (n in locked or rel == REQUEST_TESTS) and not _retest_ok(rel, n)}
+                and (n in locked or rel == REQUEST_TESTS)}
         if not held:
             return "", []
         part = restore_tests(old, new, held)
@@ -4034,6 +4734,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
         # what the guards would refuse, said up front, so the first edit can get it right (Nov 18, task 60: the
         # part-of-word problem in test_3a was only learned from refusals, and the retry still missed it)
         pw = part_word_checks(written[rel]) if _is_test(rel) else {}
+        if course.told:                                  # what the last self-check found (Nov 23)
+            what += "\n\n" + course.told
         if pw:
             what += ("\n\nIf you change any of these tests, fix this in it too, or the edit is refused:\n- "
                      + "\n- ".join(pw.values()))
@@ -4098,16 +4800,6 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                 moved_in(rel, elsewhere)
                 return
             note += f" (the first edits broke the file: {broke}; asked again)"
-        if body != written[rel] and rel == REQUEST_TESTS and retest:
-            # each request test changed because the request asks it is named, with the reason (task 69, check (l))
-            try:
-                own = [n for n in _changed_tests(written[rel], body, set(_func_nodes(written[rel])))
-                       if _retest_ok(rel, n)]
-            except SyntaxError:
-                own = []
-            if own:
-                notes.append(f"`{rel}`: changed {', '.join(own)} because the request asks for its own tests to change")
-                smithy_diagnose.record(hist, "request_tests_changed", tests=own)
         if body != written[rel]:
             inside(folder, rel).write_text(body, encoding="utf-8")
             written[rel] = body
@@ -4156,7 +4848,7 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
             # task 56: NVIDIA's gpt-oss-20b rewrote the test file and kept the wrong test)
             with worker_shared.strong_models(float(ctx.cfg.get("rewrite_min_model_b", 70) or 0)):
                 body = _strip_outer_fence(ctx.chat(msgs, 8000), False)
-        except (BudgetOut, TooLongForLocal):
+        except (BudgetOut, TooLongForLocal, worker_backend.Stopped):  # a cancel is never "not kept" (Nov 21)
             raise
         except worker_cloud.NoStrongModel as e:
             steps.info("%s: not written whole this round: %s.", rel, e)
@@ -4271,7 +4963,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                 written[REQUEST_TESTS] = remove_added_tests(written[REQUEST_TESTS], job_id)
                 target.write_text(written[REQUEST_TESTS], encoding="utf-8")
                 steps.info("The request tests added earlier had build problems; they're written again.")
-            new_checks = uncovered_checks(_request_checks(items), written[REQUEST_TESTS])
+            new_checks = [c for c in uncovered_checks(_request_checks(items), written[REQUEST_TESTS])
+                          if not is_run_check(c)]             # answered from the Sandbox runs, in the result
             if new_checks and not any(f"test_t{job_id}_" in n for n in re.findall(r"def (test_\w+)", written[REQUEST_TESTS])):
                 steps.info("Writing tests in %s for the %d checks no test there quotes.", REQUEST_TESTS, len(new_checks))
                 try:
@@ -4349,13 +5042,21 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                     except (worker_cloud.NoStrongModel, RuntimeError, ValueError) as e:
                         reply = ""
                         steps.info("The request's own tests weren't corrected: %s.", e)
+                    if reply:                          # kept for tracing a refusal (Nov 22: task 72's wasn't)
+                        with open(SMITHY.results_dir / f"{job_id:05d}-corrections.txt", "a", encoding="utf-8") as fh:
+                            fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M')} {', '.join(sorted(todo))}\n{reply}\n")
                     funcs, imports = corrected_funcs(reply, set(todo))
                     def problems_of(text: str) -> list[str]:
                         target.write_text(text, encoding="utf-8")
                         return _own_problems(REQUEST_TESTS)
 
+                    def reviewed(name: str, old_src: str, new_src: str) -> str:
+                        return review_change(ctx, p.get("change") or p.get("request", ""), name, old_src, new_src)
+
                     try:
-                        after, kept_c, refused_c = keep_good_corrections(before, funcs, imports, problems_of)
+                        after, kept_c, refused_c = keep_good_corrections(before, funcs, imports, problems_of, reviewed)
+                    except (BudgetOut, TooLongForLocal) as e:      # out of room to review: none of them, never unreviewed
+                        after, kept_c, refused_c = before, [], [f"all of them (couldn't be reviewed: {e})"]
                     except SyntaxError:
                         after, kept_c, refused_c = before, [], ["all of them (the file didn't parse)"]
                     target.write_text(after, encoding="utf-8")
@@ -4497,9 +5198,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
         names (its "Files:" lines, names without .py), in the order they're named; else the longest. Never a file
         the plan keeps the same (Nov 15, task 56: the notes named no file, the item's first line neither, so all
         three items went to academy_sources.py, the longest, which the request said to leave as it is). Never the
-        tests written from the request, which no fix changes (Nov 17, task 58: a missing change went there, refused),
-        unless the request asks for its own tests to change (request_retests; Nov 20, task 69)."""
-        shut = set() if retest else {REQUEST_TESTS}
+        tests written from the request, which no fix changes (Nov 17, task 58: a missing change went there, refused)."""
+        shut = {REQUEST_TESTS}
         pick = [r for r in code if r not in same and r not in shut] or [r for r in code if r not in shut]
         for text in (ticks[n][1], items[n]):
             found = _names(text, [{"path": r} for r in pick], stems=True)
@@ -4530,6 +5230,7 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
             missing = [n for n, (state, _) in ticks.items() if state == "MISSING"]   # NOT SAID isn't fixed blind
             if not missing and not problems:
                 break
+            round_start = dict(written)                   # the self-check's undo point (Nov 23)
             steps.info("Check round %d of %d%s: %s; asking for fixes.", rnd, limit, smithy_sandbox.about(), ", ".join(filter(None, [
                 f"{len(missing)} change{'s' if len(missing) != 1 else ''} not in the files yet" if missing else "",
                 f"{len(problems)} build problem{'s' if len(problems) != 1 else ''}" if problems else ""])))
@@ -4562,7 +5263,9 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                 problems, checked = all_problems()   # again: the edits may have changed them
                 problems = problems + aimed_call_problems(problems, written, {REQUEST_TESTS})   # Nov 20, task 69
                 for rel in code:
-                    mine = [x for x in problems if x.startswith(rel + " ")]
+                    # a file the plan keeps the same isn't edited, for a problem either (Nov 23: the self-check
+                    # counts that as drift; its problems are reported, not fixed against the request)
+                    mine = [x for x in problems if x.startswith(rel + " ")] if rel not in same else []
                     if mine:
                         mine += [x for x in dead if x.startswith(rel + " ")]     # tidied along with the rest
                         # the change's own words for this file, so "never calls record()" says what record() is
@@ -4576,6 +5279,12 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                                  "out an import of a missing function):\n- " + "\n- ".join(mine[:30])
                             + ("\n\nWhat the change asks for, where it names this file:\n\n" + "\n\n".join(asked[:3])
                                if asked else ""), must=True)
+            if _course_round(course, f"after fix round {rnd}", round_start, written, folder, wrong_tests, hist):
+                if course.stop_now():
+                    stopped = course.stop_text()
+                    break
+                problems, checked = all_problems()     # the files are as they were before the round
+                continue
             old_ticks = ticks
             ticks, problems, checked = check()
             if (late := over_time(hist, ctx.cfg)):
@@ -4651,15 +5360,26 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
     # the tests, in a throwaway Windows Sandbox (smithy_sandbox; off unless sandbox_tests is on). Only for the
     # whole build, once it builds clean; a failure gets one fix round (sandbox_fix_rounds) and runs again.
     sandbox = {"status": "off", "tests": {}, "output": {}, "why": ""}
+    if only is None and not stopped:
+        if _course_whole(course, earlier, written, folder, wrong_tests, hist) and course.stop_now():
+            stopped = course.stop_text()
     # a problem the code runs with all the same (a name defined twice) doesn't keep the tests from running; it
     # still leaves the build NOT COMPLETE (Nov 17, task 58: one repeated import meant its tests never ran)
     if only is None and not stopped and not blocks_tests(problems) and any(smithy_sandbox.is_test(r) for r in code):
         stop = getattr(ctx, "_should_stop", None)
         escalated, strong = False, None
+        prev_fails: set[str] | None = None
+        course_before: dict[str, str] | None = None
         try:
             for rnd in range(int(ctx.cfg.get("sandbox_fix_rounds", 1)) + 1):
                 if rnd and (late := over_time(hist, ctx.cfg)):
                     stopped = late
+                    break
+                if rnd and course_before is not None and _course_round(
+                        course, f"after test fix round {rnd}", course_before, written, folder, wrong_tests, hist):
+                    # the round was undone, so the last test run is of these files again: it stands
+                    if course.stop_now():
+                        stopped = course.stop_text()
                     break
                 if (late := stalled(hist, ctx.cfg)):
                     # the last round's fixes weren't tested: the best round's files are what's kept
@@ -4680,19 +5400,41 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                 relock()
                 # the round with the fewest failing tests is kept; a worse one goes back to it and the fixing stops
                 # for now (Nov 20, task 67)
+                # the ground the earlier version held, first: a round that fixes new tests by breaking ones the
+                # program already passed isn't better (the user, Nov 23: strategic, not tactical)
+                lost = smithy_course.lost_ground(course.yard, fails, prev_fails)
+                if lost:
+                    smithy_diagnose.record(hist, "course_drift", stage=f"test run {rnd + 1}", lost=lost[:12])
+                prev_fails = set(fails)
                 if job_id and sandbox["status"] in ("passed", "failed"):
                     best = load_best(SMITHY.results_dir, job_id)
-                    if best is None or len(fails) < best[0]:
-                        save_best(SMITHY.results_dir, job_id, folder, code, len(fails))
-                    elif len(fails) > best[0]:
+                    now_rank = smithy_course.rank(course.yard, fails)
+                    best_rank = (best_lost(SMITHY.results_dir, job_id), best[0]) if best else None
+                    if best is None or now_rank < best_rank:
+                        save_best(SMITHY.results_dir, job_id, folder, code, len(fails), now_rank[0])
+                        if lost:
+                            course.drift(f"after test run {rnd + 1}", [
+                                f"{len(lost)} test{'s' if len(lost) != 1 else ''} the earlier version passed "
+                                f"fail{'s' if len(lost) == 1 else ''} now ({', '.join(lost[:6])})"], undone=False)
+                        elif rnd:
+                            course.on_course(f"after test run {rnd + 1}")
+                    elif now_rank > best_rank:
                         back = restore_best(best[1], folder, code)
                         for r in back:
                             written[r] = (folder / r).read_text(encoding="utf-8-sig", errors="replace")
+                        if lost or now_rank[0] > best_rank[0]:
+                            course.drift(f"after test run {rnd + 1}", [
+                                f"tests the earlier version passed fail now ({', '.join((lost or sorted(set(fails) & set(course.yard.get('held_tests', []))))[:6])})"],
+                                undone=bool(back))
+                            steps.info("%s", course.lines[-1])
                         if back:
-                            steps.info("The tests went backwards (%d failing, the best was %d); the best round's "
-                                       "files are put back.", len(fails), best[0])
-                            notes.append(f"**The tests went backwards ({len(fails)} failing; the best round had "
-                                         f"{best[0]}), so the best round's files were put back** "
+                            older = (f", {now_rank[0]} of them tests the earlier version passed" if now_rank[0]
+                                     or best_rank[0] else "")
+                            was = f"{best[0]}, {best_rank[0]} of them the earlier version's" if older else f"{best[0]}"
+                            steps.info("The tests went backwards (%d failing%s; the best round had %s); the best "
+                                       "round's files are put back.", len(fails), older, was)
+                            notes.append(f"**The tests went backwards ({len(fails)} failing{older}; the best round had "
+                                         f"{was}), so the best round's files were put back** "
                                          f"({', '.join(f'`{r}`' for r in back[:8])}). Run it again to continue from there.")
                             smithy_diagnose.record(hist, "best_restored", failing=len(fails), best=best[0], files=back)
                             if not escalated and rnd < int(ctx.cfg.get("sandbox_fix_rounds", 1)):
@@ -4707,6 +5449,9 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                                 smithy_diagnose.record(hist, "escalated", min_b=least)
                                 continue
                             break
+                if course.stop_now():                          # drift twice: stop and explain (Nov 23)
+                    stopped = course.stop_text()
+                    break
                 # tests of the earlier version that passed there and fail now: the files this version changed that the
                 # request doesn't name go back to the earlier version's
                 if sandbox["status"] == "failed" and p.get("parent_id") and earlier is not None:
@@ -4743,11 +5488,15 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                         relock()
                         if job_id and sandbox["status"] in ("passed", "failed"):
                             again_best = load_best(SMITHY.results_dir, job_id)
-                            if again_best is None or len(fails) < again_best[0]:
-                                save_best(SMITHY.results_dir, job_id, folder, code, len(fails))
+                            again_rank = smithy_course.rank(course.yard, fails)
+                            if again_best is None or again_rank < (best_lost(SMITHY.results_dir, job_id),
+                                                                   again_best[0]):
+                                save_best(SMITHY.results_dir, job_id, folder, code, len(fails), again_rank[0])
+                        prev_fails = set(fails)
                 if sandbox["status"] != "failed" or rnd >= int(ctx.cfg.get("sandbox_fix_rounds", 1)):
                     break
                 before = {r: (folder / r).read_bytes() for r in code if (folder / r).exists()}
+                course_before = dict(written)              # the self-check's undo point (Nov 23)
                 for t, state in sandbox["tests"].items():
                     if state == "passed":
                         continue
@@ -4812,6 +5561,14 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
                     code_wrong = [n for n in failing if word.get(n) in ("code", "both") and n not in to_judge]
                     named = fix_files_judged(folder, t, named, code, same, bool(wrong_here), code_wrong,
                                              any(n not in code_wrong for n in failing))
+                    named, kept_out = outside_fixes(named, same, plan) if code_wrong else (named, [])
+                    if kept_out:
+                        smithy_diagnose.record(hist, "outside_fixes", test=t, files=kept_out)
+                        notes.append(f"**`{t}`: {', '.join(code_wrong)} would need `{'`, `'.join(kept_out)}` changed, "
+                                     "which this request's fixes keep the same, so it wasn't changed.** It needs its "
+                                     "own follow-up.")
+                        if not named:
+                            continue
                     both_here = [n for n in wrong_here if word.get(n) == "both"]
                     if wrong_here:                     # judged wrong: the test is corrected to the request
                         wanted += ("\n\nThese tests were checked against the request and found wrong: "
@@ -4965,6 +5722,18 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
         notes.append("**Tests not run:** " + ", ".join(f"`{t}`" for t in tests)
                      + (f" ({why_not})." if why_not else " (The Smithy never runs code)."))
         truth.append("Its tests have NOT been run, so don't say they pass.")
+    # checks about the test run itself ("no test that passed before fails now"): answered here, never as a test
+    run_checks = [c for c in _request_checks(items) if is_run_check(c)] if items else []
+    if run_checks:
+        then = parent_failing(SMITHY.results_dir, int(p["parent_id"])) if p.get("parent_id") else None
+        answers = run_check_answers(run_checks, failing_names(sandbox) if ran else set(), earlier, then, folder, ran)
+        notes.append("**Checks about the test run (answered by The Smithy from the Sandbox runs):**\n- "
+                     + "\n- ".join(answers))
+        failed = [a.split(" ", 1)[0] for a in answers if " FAILED " in a]
+        if failed:
+            left.append(f"check{'s' if len(failed) != 1 else ''} {', '.join(failed)} failed in the Sandbox run")
+        truth.append("These checks about the test run were answered by The Smithy, say them as written: "
+                     + " | ".join(answers))
     if ticks:
         done = [n for n in ticks if n not in not_done]
         unread = [n for n in not_done if ticks[n][0] == "NOT SAID"]
@@ -4990,7 +5759,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
         if found:
             steps.info("Self-check: %s", " | ".join(x[:140] for x in found))
     if only is None:
-        notes.append(_benchmarks(job_id, hist, problems, sandbox, left, time.monotonic() - started))
+        notes.append(_course_result(ctx, job_id, course, earlier, written, sandbox, hist, stopped))
+        notes.append(_benchmarks(job_id, hist, problems, sandbox, left, time.monotonic() - started, course))
     steps.info("Checks clean." if not left else "Still not clean after %d round%s: %s.", *(
         () if not left else (rounds, "" if rounds == 1 else "s", "; ".join(left))))
     return notes, "\n".join(truth), left
@@ -5839,6 +6609,130 @@ def estimate_build_tokens(plan: dict, request: str, cfg: dict, budget_chars: int
     return total, why
 
 
+def _course_undo(before: dict[str, str], written: dict[str, str], folder: Path) -> list[str]:
+    """Put a round's files back as they were before it (in `written` and on disk); the files put back."""
+    back = []
+    for rel in list(written):
+        if rel not in before:
+            try:
+                inside(folder, rel).unlink()
+            except OSError:
+                pass
+            del written[rel]
+            back.append(rel)
+        elif written[rel] != before[rel]:
+            inside(folder, rel).write_text(before[rel], encoding="utf-8")
+            written[rel] = before[rel]
+            back.append(rel)
+    return back
+
+
+def _course_round(course, stage: str, before: dict[str, str], written: dict[str, str], folder: Path,
+                  free_tests: set[str], hist: Path | None) -> bool:
+    """A fix round's self-check, in code: drift undoes the round and tells the next one why (True); on course says
+    so in one plain line (False)."""
+    if before == written:
+        return False
+    why = smithy_course.round_drift(course.yard, before, written, set(free_tests))
+    if why:
+        back = _course_undo(before, written, folder)
+        line = course.drift(stage, why, undone=True)
+        steps.info("%s", line)
+        smithy_diagnose.record(hist, "course_drift", stage=stage, why=[w[:200] for w in why[:4]], files=back)
+        return True
+    grew = smithy_course.growth_note(before, written)
+    steps.info("%s", course.on_course(stage, grew))
+    return False
+
+
+def _course_whole(course, earlier: Path | None, written: dict[str, str], folder: Path, free_tests: set[str],
+                  hist: Path | None) -> bool:
+    """Before the Sandbox run: the whole build against the earlier version (what the program could already do).
+    Drift: a file the request keeps as it is goes back to the earlier version's; the rest is told to the fix rounds
+    and counted (True)."""
+    stage = "before the test run"
+    if earlier is None or not Path(earlier).is_dir():
+        steps.info("%s", course.on_course(stage, "a first version, so there's no earlier ground to hold yet"))
+        return False
+    before = {}
+    for rel in written:
+        f = Path(earlier) / rel
+        if f.is_file():
+            before[rel] = f.read_text(encoding="utf-8-sig", errors="replace")
+    after = {r: t for r, t in written.items() if r in before}
+    why = smithy_course.round_drift(course.yard, before, after, set(free_tests))
+    if not why:
+        steps.info("%s", course.on_course(stage))
+        return False
+    keep = set(course.yard.get("keep", []))
+    back = _course_undo({r: before[r] for r in written if r in keep and r in before},
+                        {r: written[r] for r in written if r in keep and r in before}, folder)
+    for r in back:
+        written[r] = before[r]
+    line = course.drift(stage, why, undone=False)
+    if back:
+        line += " Put back as the earlier version had " + ("them" if len(back) > 1 else "it") + ": " + ", ".join(back) + "."
+        course.lines[-1] = line
+    steps.info("%s", line)
+    smithy_diagnose.record(hist, "course_drift", stage=stage, why=[w[:200] for w in why[:4]], files=back)
+    return True
+
+
+def _course_result(ctx, job_id: int, course, earlier: Path | None, written: dict[str, str], sandbox: dict,
+                   hist: Path | None, stopped: str) -> str:
+    """The last checkpoint, before the result: a short model check of everything this task changed against the
+    project's purpose (a note only), and the task's self-check lines for the person."""
+    before = {}
+    if earlier is not None and Path(earlier).is_dir():
+        for rel in written:
+            f = Path(earlier) / rel
+            if f.is_file():
+                before[rel] = f.read_text(encoding="utf-8-sig", errors="replace")
+    state, why = ("unanswered", "")
+    if job_id and not stopped:
+        state, why = smithy_course.model_check(ctx, course.yard, "What this task changed",
+                                               smithy_course.changes_summary(before, written))
+    course.checkpoints += 1
+    course.note(f"Self-check before the result (a short model check, a note only): {state}" + (f": {why}" if why else ""))
+    steps.info("%s", course.lines[-1])
+    smithy_diagnose.record(hist, "course_end", state=state, drifts=course.drifts, undone=course.undone)
+    held = course.yard.get("held_tests", [])
+    fails = failing_names(sandbox) if sandbox.get("status") in ("passed", "failed") else None
+    if held and fails is not None:
+        lost = sorted(set(held) & fails)
+        ground = (f"{len(held) - len(lost)} of the {len(held)} tests the earlier version passed still pass"
+                  + (f"; these don't: {', '.join(lost[:8])}" if lost else ""))
+    elif held:
+        ground = f"the {len(held)} tests the earlier version passed weren't run this time"
+    else:
+        ground = "a first version, or the earlier version's test run isn't known: no earlier ground to compare"
+    return ("**Self-checks (the long-term course):** " + ground + f"; {course.drifts} drift"
+            + ("s" if course.drifts != 1 else "") + f", {course.undone} round" + ("s" if course.undone != 1 else "")
+            + " undone.\n- " + "\n- ".join(course.lines[-12:]))
+
+
+def _course_yardstick(ctx, job_id: int, p: dict, plan: dict, parent: dict | None, results: Path) -> dict:
+    """The self-checks' yardstick, written once the plan is ready, and the first checkpoint: a short model check of
+    the plan against the project's purpose (it only adds a note). A task carried on keeps its earlier answer."""
+    earlier = parent["folder"] if parent else None
+    failing = parent_failing(results, int(p["parent_id"])) if parent else None
+    first = (first_params(int(p["parent_id"])).get("request") if p.get("parent_id") else "") or p.get("request", "")
+    yard = smithy_course.yardstick(p, plan, first, earlier, failing)
+    old = smithy_course.load(results, job_id) if job_id else None
+    yard["plan_check"] = (old or {}).get("plan_check")
+    if not yard["plan_check"] and job_id:
+        summary = "\n".join(f"- {f['path']} ({f.get('change', 'new')}): {f.get('purpose', '')[:160]}"
+                            for f in plan.get("files", []))
+        state, why = smithy_course.model_check(ctx, yard, "The plan", summary)
+        yard["plan_check"] = [state, why]
+    state, why = yard["plan_check"] or ["unanswered", ""]
+    steps.info("Self-check after the plan: %s%s (%d test%s of the earlier version to hold).",
+               state, f": {why}" if why else "", len(yard["held_tests"]), "" if len(yard["held_tests"]) == 1 else "s")
+    if job_id:
+        smithy_course.save(results, job_id, yard)
+    return yard
+
+
 def _set_own_limit(ctx, job_id: int, plan: dict, p: dict, budget: int, parent: dict | None) -> None:
     """cloud.auto_task_tokens: the build looks at its own plan and sets its own token limit, between
     max_tokens_per_task (the least) and auto_task_tokens_max (the most; the user's ceiling, default 600,000).
@@ -5973,6 +6867,8 @@ def run_build(ctx, p: dict):
         raise ValueError("the plan has no files of the build left (" + "; ".join(left_out) + ")")
     smithy_sandbox.ABOUT.set(project_words(plan.get("name") or p.get("project") or ""))
     _set_own_limit(ctx, job_id, plan, p, budget, parent)     # set again after a pause: begin_task clears it
+    # the strategic self-checks' yardstick: where the program is heading, not just this task (the user, Nov 23)
+    _course_yardstick(ctx, job_id, p, plan, parent, results)
     version = int(p.get("version", 1))
     name = plan["name"] or slug(p["request"])
     folder = results / (f"{job_id:05d}-{name}" + (f"-v{version}" if version > 1 else ""))
@@ -6022,12 +6918,23 @@ def run_build(ctx, p: dict):
             shutil.copyfile(old_path, target)
             written[rel] = target.read_text(encoding="utf-8", errors="replace")
             continue
+        if rel == REQUEST_TESTS and old_path is not None:   # its own guarded correction step changes it, nothing else
+            steps.info("%s keeps its tests: copied (only its own guarded step corrects them).", rel)
+            shutil.copyfile(old_path, target)
+            written[rel] = target.read_text(encoding="utf-8", errors="replace")
+            continue
         span = 0.40 if staged else 0.80
         ctx.step(0.10 + span * i / n, 0.10 + span * (i + 1) / n)
         old = old_path.read_text(encoding="utf-8", errors="replace") if old_path else None
         if old is not None and len(old) >= edit_min:
             body, note = _edit_file(ctx, job_id, _edit_messages(p, desc, plan, rel, written, old), rel, old,
                                     others=written, callers={**prev_py, **written})
+            # the same guards as a fix round (Nov 22, task 73: three locked tests renamed, nobody asked)
+            why = (test_edit_refused(rel, old, body, p.get("change", "")) if _is_test(rel)
+                   else added_invisible(rel, old, body) or bypasses_flag(rel, old, body))
+            if why:
+                steps.info("%s: the edit wasn't kept (%s); left for the checks.", rel, why)
+                body, note = old, f"`{rel}`: its edit wasn't kept ({why}); left for the checks"
             edit_notes.append(note)
             target.write_text(body, encoding="utf-8")
             written[rel] = body
@@ -6263,7 +7170,7 @@ def failing_names(sandbox: dict) -> set[str]:
                          or {t: ""})}
 
 
-def save_best(base: Path, job_id: int, folder: Path, rels: list[str], failing: int) -> None:
+def save_best(base: Path, job_id: int, folder: Path, rels: list[str], failing: int, lost: int = 0) -> None:
     """The files of the round with the fewest failing tests so far, kept in `<id>-best` beside the task's results."""
     best = base / f"{job_id:05d}-best"
     shutil.rmtree(best, ignore_errors=True)
@@ -6273,7 +7180,8 @@ def save_best(base: Path, job_id: int, folder: Path, rels: list[str], failing: i
             (best / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, best / rel)
     best.mkdir(parents=True, exist_ok=True)
-    (best / "best.json").write_text(json.dumps({"failing": failing, "at": time.time()}), encoding="utf-8")
+    (best / "best.json").write_text(json.dumps({"failing": failing, "lost": lost, "at": time.time()}),
+                                    encoding="utf-8")
 
 
 def load_best(base: Path, job_id: int) -> tuple[int, Path] | None:
@@ -6282,6 +7190,14 @@ def load_best(base: Path, job_id: int) -> tuple[int, Path] | None:
         return int(json.loads((best / "best.json").read_text(encoding="utf-8"))["failing"]), best
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def best_lost(base: Path, job_id: int) -> int:
+    """How many of the earlier version's passing tests the best round failed (0 when not saved: older best rounds)."""
+    try:
+        return int(json.loads((base / f"{job_id:05d}-best" / "best.json").read_text(encoding="utf-8")).get("lost", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
 
 
 def restore_best(best: Path, folder: Path, rels: list[str]) -> list[str]:

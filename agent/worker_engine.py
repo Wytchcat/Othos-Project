@@ -437,6 +437,10 @@ class Worker:
                 see_me()
             self.write_status("held back" if held else "working")
 
+        def held_beat(seconds: float) -> None:       # a step held for a call (worker_shared.wait_while_call)
+            deadline[0] += seconds
+            should_stop(0, frac=self.current.get("progress") or 0.0)
+
         if isinstance(backend, worker_cloud.Chain) and \
                 str((self.cfg.get("cloud") or {}).get("when_all_out", "ask")).lower() != "local":
             backend.ask = lambda back: self._wait_for_tokens(row, back, deadline)
@@ -449,14 +453,15 @@ class Worker:
         t0 = time.monotonic()
         artifact = None
         try:
-            if jt.run:
-                summary, full, artifact = jt.run(TaskContext(self, row, model, threads, should_stop, backend), params)
-            else:
-                steps.info("Writing the answer.")
-                if backend is self.backend:           # one-call types too (Firestarter, Nov 14: a followup
-                    # on a long earlier result is about 8,900 tokens)
-                    worker_cloud.check_fits(jt.build(params), jt.max_tokens, self.cfg)
-                summary, full = split_result(backend.chat(model, jt.build(params), threads, jt.max_tokens, should_stop))
+            with worker_shared.while_held(held_beat):
+                if jt.run:
+                    summary, full, artifact = jt.run(TaskContext(self, row, model, threads, should_stop, backend), params)
+                else:
+                    steps.info("Writing the answer.")
+                    if backend is self.backend:           # one-call types too (Firestarter, Nov 14: a followup
+                        # on a long earlier result is about 8,900 tokens)
+                        worker_cloud.check_fits(jt.build(params), jt.max_tokens, self.cfg)
+                    summary, full = split_result(backend.chat(model, jt.build(params), threads, jt.max_tokens, should_stop))
         except Stopped as s:
             if s.reason == "cancelled":
                 log.info("task %d stopped (cancelled)", row["id"])

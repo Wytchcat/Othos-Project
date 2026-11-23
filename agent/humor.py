@@ -33,7 +33,7 @@ _PATTERNS = [
                         rf"\bbe (?:a bit |a little |much )?(?:more )?serious\b|\bstop (?:joking|teasing|with the (?:jokes|sarcasm))\b|"
                         rf"\b(?:too|so) (?:sarcastic|silly)\b|\bnot so (?:sarcastic|jokey)\b|"
                         rf"\bi (?:don'?t|do not) (?:really )?(?:like|love|enjoy) (?:the |your )?{_HUM}\b", _I)),
-    ("more", re.compile(rf"\bmore (?:jokes|humou?r|sarcasm|teasing)\b|\bbe (?:a bit |a little )?(?:funnier|more sarcastic|more playful)\b|"
+    ("more", re.compile(r"\bmore (?:jokes|humou?r|sarcasm|teasing)\b|\bbe (?:a bit |a little )?(?:funnier|more sarcastic|more playful)\b|"
                         r"\b(?:crack|make|tell) more jokes\b", _I)),
     ("keep", re.compile(rf"\b(?:i )?(?:really |do |still )?(?:like|love|enjoy) (?:the |your )?{_HUM}\b|"
                         rf"\bkeep (?:the|your) {_HUM}\b(?! to (?:yourself|myself))|"

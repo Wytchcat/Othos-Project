@@ -32,17 +32,42 @@ def _redact(text: str) -> str:
         return text
 
 
+def _clean(value):
+    """Every text in an event hidden (redacted) on its own, and anything UTF-8 can't hold (a lone surrogate from a
+    test's output) replaced, so neither can break the line."""
+    if isinstance(value, str):
+        return _redact(value).encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {(_clean(k) if isinstance(k, str) else str(k)): _clean(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_clean(v) for v in value]
+    return value if value is None or isinstance(value, (bool, int, float)) else _clean(str(value))
+
+
 def record(path: Path | None, kind: str, **fields) -> None:
-    """One event to the task's history; never fails the task."""
+    """One event to the task's history; never fails the task, and never loses the event without a trace: each text is
+    hidden on its own, then the whole line once more; a line that still can't be written goes in short (kind, status,
+    failing tests). The judging and the test locks read these (Nov 22, task 74: three Sandbox runs were never written,
+    the error hidden, so no failing test was judged)."""
     if path is None:
         return
+    event = {"ts": round(time.time(), 1), "kind": kind, **fields}
     try:
-        line = json.loads(_redact(json.dumps({"ts": round(time.time(), 1), "kind": kind, **fields},
-                                             ensure_ascii=False)))
+        clean = _clean(event)
+        text = json.dumps(clean, ensure_ascii=False)
+        try:
+            text = json.dumps(json.loads(_redact(text)), ensure_ascii=False)   # a secret split across fields too
+        except ValueError:
+            pass                                                              # hiding broke the line: fields are hidden
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(line, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
+            fh.write(text + "\n")
+    except Exception as e:
+        try:
+            short = {k: _clean(event[k]) for k in ("ts", "kind", "status", "failing") if k in event}
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({**short, "record_error": type(e).__name__}) + "\n")
+        except Exception:
+            pass
 
 
 def read(path: Path | None) -> list[dict]:
