@@ -43,6 +43,10 @@ Othos\
    - [Git](https://git-scm.com/download/win) (optional, for updates).
    - Prefer a window? `installer\` has the source for an optional `OthosSetup.exe`
      (see `installer\README.md`). `setup.ps1` below does the same thing.
+     - Downloaded the ZIP or cloned with Git? Put `OthosSetup.exe` in this `Othos` folder,
+       next to `agent` and `ui`, then open it.
+     - It only copies `agent` and `ui` (when you pick a different folder) and runs
+       `agent\setup.ps1`. It downloads nothing itself; `setup.ps1` does the downloads.
 2. Open PowerShell in this folder and run:
    ```powershell
    powershell -ExecutionPolicy Bypass -File setup.ps1

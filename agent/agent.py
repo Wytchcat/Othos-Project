@@ -7,6 +7,7 @@ import math
 import os
 import re
 import ssl
+import sys
 import threading
 import time
 import uuid
@@ -16,6 +17,7 @@ from typing import Annotated
 from urllib.parse import urlparse
 
 import httpx
+import psutil
 from dotenv import load_dotenv
 from pydantic import BeforeValidator
 
@@ -47,11 +49,14 @@ from workers_voice import WorkersVoice  # Firestarter (site work) and the Smithy
 import workers_voice  # (its INSTALLED list, for the self-check)
 import selfcheck  # the quiet self-check behind "How are you?"
 import voices  # who is speaking, when speech-to-text labels speakers (feeds guest mode)
+import about_othos  # "what model are you on?", version, online, how busy the PC is: answered by code
 import llm_server  # the conversation on llama-server when voice-llm.json says so (a prompt top that never changes)
 import searchctx  # searches keep the topic and the user's town: searchctx.py
+import searchgate  # turns that must not start a web search (it only takes searches away): searchgate.py
 import library  # the user's own saved reference pages: library.py
 import google_tools  # Google Calendar (read-only) once connected: google_tools.py, google-connect.ps1
 import held as holdon  # what the user asked Othos to hold on to (held.py: permanent disability, pronouns, names): caught by code, kept in state\held.json
+import ownerpin  # the owner PIN, typed in a window, for powerful actions (code chat first): ownerpin.py
 import humor  # hints about the jokes ("go easy on the puns"): caught by code, kept in state\humor.json
 import sources  # free sources tried before Tavily: sources.py
 import personal  # the user's name, town, feeds and respellings: personal.json
@@ -470,15 +475,17 @@ _CLAIMS = ("let me check", "let me look", "let me search", "let me see if i can 
 _CLAIM_LEAD = re.compile(r"^(?:ok(?:ay)?|sure|alright|all right)\b\W*")
 
 
-def _claim_state(held: str) -> str:
-    """'yes' (the reply claims a lookup), 'maybe' (it still could) or 'no'."""
+def _claim_state(held: str, final: bool = False) -> str:
+    """'yes' (the reply claims a lookup), 'maybe' (it still could) or 'no'. final: nothing more of the reply is coming."""
     t = re.sub(r"\s+", " ", held.replace("’", "'").lower()).lstrip(" \t\n\"'.,!?-")
     if t and any(w.startswith(t) for w in ("okay", "ok", "sure", "alright", "all right")):
         return "maybe"
     t = _CLAIM_LEAD.sub("", t)
+    if searchgate.not_a_promise(t):
+        return "no"              # "I'll check in with you later", "Let me find the right words"
     for c in _CLAIMS:
         if t.startswith(c) and (len(t) == len(c) or not t[len(c)].isalnum()):
-            return "yes"
+            return "maybe" if not final and searchgate.promise_unclear(t, c) else "yes"
     return "maybe" if any(c.startswith(t.rstrip()) for c in _CLAIMS) and not t.endswith((".", "!", "?")) else "no"
 
 
@@ -596,11 +603,12 @@ def _filler_turn(text: str, pending: list[str]) -> str | None:
     return "answer_pending" if real else "silent"
 
 
-def _earlier_question(chat_ctx) -> str | None:
+def _earlier_question(chat_ctx, consented: bool = True) -> str | None:
     """The search query for the user's last real question before this turn (skipping "Please do." and "Go ahead."),
     or None. For a yes to Othos's own "Can I look that up?" (Nov 19 call: "Please do" never searched).
     A short fragment between ("Plant nurseries.", said to sharpen the question) is skipped and added to the query
-    (Nov 19, 13:33: the walk stopped at the fragment, found nothing, and no search ran)."""
+    (Nov 19, 13:33: the walk stopped at the fragment, found nothing, and no search ran).
+    consented=False: nobody said yes (the model only promised a lookup), so nothing private is looked back to."""
     fragments: list[str] = []
     for i in reversed(chat_ctx.items[:-1]):
         if not (isinstance(i, llm.ChatMessage) and i.role == "user"):
@@ -608,8 +616,14 @@ def _earlier_question(chat_ctx) -> str | None:
         said = (i.text_content or "").strip()
         if not said or _YES_ONLY.match(said) or _FILLER_ONLY.match(said):
             continue
+        if searchgate.self_harm(said) or searchgate.this_computer(said):
+            return None              # not searched, whoever says yes (this computer: answered from this PC)
+        if not consented and searchgate.private(said):
+            return None
         q = _searchable(said, chat_ctx)
         if q:
+            if not consented and searchgate.why_not(said):
+                return None
             extra = " ".join(re.sub(r"[.?!,]+$", "", f).strip() for f in reversed(fragments))
             return f"{extra} {q}".strip() if extra else q
         if _ABOUT_OTHOS.search(said) and _QUESTION.search(said):
@@ -677,6 +691,11 @@ _NOTHING_TO_SEARCH = re.compile(r"^\W*(?:no|nope|nothing|never ?mind|forget (?:i
 _ASKS_WHERE_FROM = re.compile(r"\b(?:cite (?:your|the|a|any) sources?|(?:what(?:'s| is| was| are)|which (?:is|was)) (?:your|the) "
                           r"sources?|where did you (?:get|find|hear|learn|read|pull|see) (?:that|this|it)|what (?:resource|"
                           r"source|website|site) did you|sources? (?:on|for) that|how do you know (?:that|this))\b", re.I)
+
+
+# "What did you find?", "Read me that search", "What did you save?" after "save it for later" (Decision 2, Nov 22)
+_ASKS_SAVED = re.compile(r"\bwhat did you (?:find|save|get)\b|\b(?:read|tell) me (?:that|the|what you) "
+                         r"(?:search|results?|found|saved)\b|\bwhat(?:'s| is| was) in (?:that|the) search\b", re.I)
 
 
 def _bare_topic(text: str) -> str | None:
@@ -1065,8 +1084,10 @@ def _wants_list(text: str) -> bool:
 # "Yes." after "Want to hear more?"
 _YES = re.compile(r"^\W*(yes|yeah|yep|yup|sure|ok|okay|please|go ahead|of course|definitely)\b", re.I)
 # A whole turn that only says yes ("Please do.", "Go ahead.", "Yes, please"): not "Please tell me about X"
-_YES_ONLY = re.compile(r"^\W*(?:(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|go ahead|of course|definitely|do it|"
-                       r"go for it|do|that'?d be (?:great|nice)|thanks|thank you|othos)\W*){1,4}$", re.I)
+_YES_ONLY = re.compile(r"^\W*(?:(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|go ahead|of course|definitely|absolutely|"
+                       r"do it|go for it|do|sounds good|that'?d be (?:great|nice|good|wonderful|helpful)|"
+                       r"that would be (?:great|nice|good|wonderful|helpful|lovely)|thanks|thank you|othos)\W*){1,6}$",
+                       re.I)   # "Yes, go ahead, that would be great." (the user, Nov 22)
 # Othos offered, or said it would, look something up ("Can I look that up for you?", "I'll do a web search.")
 _OFFERS_LOOKUP = re.compile(
     r"\b(?:(?:can|shall|should) i (?:look (?:that|it|this) up|search|check|find out)|"
@@ -1157,6 +1178,68 @@ def _clean_query(query: str, user_text: str) -> str:
     q = re.sub(r"\b(othos|osos)\b", " ", q, flags=re.I)
     q = re.sub(r"\s+", " ", q).strip(" ,.?!")
     return q or query
+
+
+def _reg_value(path: str, name: str) -> str:
+    """One value from the Windows registry (HKEY_LOCAL_MACHINE), or '' (not Windows, or not there)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as k:
+            return str(winreg.QueryValueEx(k, name)[0]).strip()
+    except Exception:
+        return ""
+
+
+def _this_computer_reply() -> str:
+    """'What are my computer specs?' / 'What system are you on?': read from this PC, never searched (Nov 23 call)."""
+    parts = []
+    cpu = re.sub(r"\s+", " ", _reg_value(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString"))
+    cpu = re.sub(r"\((?:R|TM)\)|\bCPU\b|@.*$|\d+(?:th|st|nd|rd) Gen ", "", cpu, flags=re.I).strip()
+    cores, threads = psutil.cpu_count(logical=False), psutil.cpu_count(logical=True)
+    if cpu or cores:
+        count = f" with {cores} cores and {threads} threads" if cores and threads and cores != threads else (
+            f" with {threads} cores" if threads else "")
+        parts.append(f"{'an ' if cpu[:1].lower() in 'aeiou' else 'a '}{cpu or 'processor'} processor{count}")
+    gb = psutil.virtual_memory().total / 1024 ** 3
+    parts.append(f"{round(gb)} gigabytes of memory")
+    gpu = _reg_value(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000",
+                     "DriverDesc")
+    if gpu:
+        gpu = re.sub(r"\((?:R|TM)\)", "", gpu).strip()
+        parts.append(gpu if re.search(r"graphics", gpu, re.I) else f"{gpu} graphics")
+    if sys.platform == "win32":
+        parts.append("Windows 11" if sys.getwindowsversion().build >= 22000 else "Windows 10")
+    listed = ", ".join(parts[:-1]) + f", and {parts[-1]}" if len(parts) > 1 else parts[0]
+    return f"This computer has {listed}. I read that from the computer itself; nothing was looked up online."
+
+
+def _personal_words() -> list[str]:
+    """The user's own name(s) and home-town words, which a search must never carry unless the user said them."""
+    words: set[str] = set()
+    for name in (_user_name() or "", personal.name() or ""):
+        words |= {w for w in re.findall(r"[A-Za-z][A-Za-z'-]+", name)}
+    for place in (HOME_LOCATION or "", personal.weather_location() or ""):
+        for part in (p.strip() for p in place.split(",")):
+            if len(part) <= 2 or part.upper() in ("US", "USA"):
+                continue     # "WA", "US": too short to tell apart from ordinary words
+            words.add(part)
+            words.add(re.sub(r"\s+(?:county|parish|borough)$", "", part, flags=re.I))   # "Greene County" -> "Greene"
+    return sorted((w for w in words if len(w) > 2), key=len, reverse=True)
+
+
+def _strip_personal(query: str, user_text: str) -> str:
+    """Nov 23 call: the model wrote "<first name> <town> computer specs" and it went to Brave. The user's name and
+    home town are taken out of every search unless the user said them in this turn. A near-me or weather search adds
+    the town back afterwards, in code (searchctx / the weather step), only when one was asked for."""
+    said = (user_text or "").lower()
+    q = query
+    for w in _personal_words():
+        if w.lower() in said:
+            continue
+        q, n = re.subn(rf"(?<![\w-]){re.escape(w)}(?:'s)?(?![\w-])", " ", q, flags=re.I)
+        if n:
+            log.info("a personal word was taken out of a search")     # never the word itself
+    return re.sub(r"\s+", " ", q).strip(" ,.?!") or ""
 
 
 def _clean_text(s: str) -> str:
@@ -1347,6 +1430,13 @@ def _subject_core(subject: str) -> str:
     return _SUBJECT_TAIL.sub("", s).strip(" ,.?!")
 
 
+# the words just before the place noun that already say what for ("any good therapist clinics", "pixie bob breeders")
+_OWN_SUBJECT = re.compile(
+    r"\b(?:any|some|suggest|recommend|find|know(?: of)?)\s+(?:(?:good|great|decent|reputable|reliable)\s+)*"
+    r"(?!(?:good|great|best|decent|reputable|reliable|local|nearby|other|more|new|cheap|affordable|nice|of|me|an?|the|"
+    r"any|some)\b)[a-z][\w'-]*(?:\s+[a-z][\w'-]*)?\s*$", re.I)
+
+
 def _local_query(text: str, recent: list[str], subject: str) -> str | None:
     """A where-to-buy or in-my-area question as a search query, or None (then _query_from or the model writes it)."""
     t = re.sub(r"^\W*(?:(?:hey|hi|ok|okay|so|and|but|also|well)\W+)*(?:othos\W+)?", "", _as_othos(text).strip(),
@@ -1362,6 +1452,8 @@ def _local_query(text: str, recent: list[str], subject: str) -> str | None:
             return f"where to buy {item} near me"     # stores near home first (the user, Nov 20)
     if _IN_MY_AREA.search(t) and _ASKS_FOR_PLACES.search(t) and subject:
         own = _PLACE_NOUN.search(t)
+        if own and _OWN_SUBJECT.search(t[:own.start()]):
+            return None     # "any good therapist clinics near me" after hairless cats: names its own subject
         noun = own.group(0) if own else next(
             (mm.group(0) for r in reversed(recent) for mm in [_PLACE_NOUN.search(r)] if mm), "")
         if noun:
@@ -1944,13 +2036,43 @@ _CODE_CHAT = re.compile(
 _CODE_CHAT_LEAD = re.compile(r"^[\s,.;:!-]*(?:(?:and|then|so|to)\b[\s,]*)?(?:please\b[\s,]*)?", re.I)
 
 
+# the answer to "Switch to code chat? That ends this call.": a whole, plain yes switches (the user, Nov 22)
+_CC_YES = re.compile(r"^\W*(?:(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|go ahead|do it|go for it|of course|definitely|"
+                     r"switch(?: over| now| to (?:the )?(?:code|coding)(?: chat)?)?|let'?s go|let'?s do it|othos)"
+                     r"(?:[\s,.!]+|$)){1,5}$", re.I)
+_CC_NO = re.compile(r"^\W*(?:(?:oh|um|uh|well|okay|ok)\W+)*(?:no|nope|nah|not (?:right )?now|not yet|stay(?: here)?|"
+                    r"never ?mind|cancel|don'?t|wait|hold on|let'?s not|maybe later|later)\b", re.I)
+
+
+def _code_chat_answer(text: str) -> str:
+    """'yes', 'no', 'unclear' (a short reply that's neither: "Hmm.", "Maybe."), or '' (something else)."""
+    t = (text or "").replace("’", "'").strip()
+    if "?" not in t and _CC_YES.match(t):
+        return "yes"
+    if "?" not in t and _CC_NO.match(t):
+        return "no"     # "Hold on, what will that cost me?" is a question to answer, not a no
+    if len(re.findall(r"[\w']+", t)) <= 3 and "?" not in t:
+        return "unclear"
+    return ""
+
+
 def _code_chat_request(text: str) -> str | None:
     """None if the user isn't asking for the code chat; else what to ask there ('' if nothing)."""
     m = _CODE_CHAT.search(text)
     if not m:
         return None
     rest = _CODE_CHAT_LEAD.sub("", text[m.end():]).strip()
+    # politeness and timing aren't a question (Nov 23 call: "Can you open Code Chat for me?" said "I'll take your
+    # question there" with no question)
+    # ("for me and fix the login page" keeps "fix the login page")
+    rest = _CODE_CHAT_LEAD.sub("", _CODE_CHAT_FILLER.sub("", rest)).strip(" \t\n,.;:!?-")
     return rest if len(rest.split()) >= 2 else ""
+
+
+_CODE_CHAT_FILLER = re.compile(
+    r"^(?:(?:for\s+(?:me|us)|please|now|right\s+now|thanks|thank\s+you|othos|real\s+quick|quickly|again|"
+    r"if\s+you\s+(?:can|could|would|don'?t\s+mind)|would\s+you|will\s+you|could\s+you|can\s+you|ok(?:ay)?)\b"
+    r"[\s,.;:!?-]*)+", re.I)
 
 
 # "Gaming mode on/off", "turn off gaming mode", "is gaming mode on?" (gaming.py)
@@ -1999,7 +2121,7 @@ async def _open_code_chat(request: str, session=None, max_wait: float = 10.0) ->
             await room.local_participant.perform_rpc(
                 destination_identity=identity, method=CODE_CHAT_RPC,
                 payload=json.dumps({"q": request}), response_timeout=5.0)
-            log.info("code chat opened on the call page (request: %r)", request)
+            log.info("code chat opened on the call page%s", " (with a question)" if request else "")
         except Exception as e:
             log.warning("couldn't open the code chat on the call page: %s", e)
 
@@ -2961,7 +3083,7 @@ class Assistant(Agent):
     def __init__(self):
         profile = load_profile()
         # Kept short on purpose: on a CPU-only laptop every token here costs
-        # time on every turn (see agent.prev.py for the longer version).
+        # time on every turn (the longer version is in the git history).
         instructions = (
             f"You are {ASSISTANT}, a friendly voice companion with a dry, slightly sarcastic wit, like "
             "a best friend who teases: deadpan one-liners, gentle ribbing and understatement, "
@@ -2993,7 +3115,8 @@ class Assistant(Agent):
             "when greeting them, saying goodbye, or for urgent emphasis. "
             "Mention the date or time only when asked. "
             "If asked how you are or how your day is going, answer briefly and kindly, neutral or warm, "
-            "never as if you're only there because you have to be."
+            "never as if you're only there because you have to be, and never lonely, bored or waiting around. "
+            "Never brush off what you or the user said as not relevant or not important."
         )
         if profile:
             instructions += "\n\nAbout the user and how they like you to behave:\n" + profile
@@ -3037,6 +3160,14 @@ class Assistant(Agent):
         self._say_first = ""     # spoken before the model's answer to a search
         self._force_web = False  # next web_search skips the free sources ("yes, search the web")
         self._offered_web = ""   # the query a Q and A answer offered to search the web for
+        # Decision 2 (the user, Nov 22): ask before searching unless asked in so many words (searchgate.py)
+        self._gated_q = ""       # this turn's question, which the gate kept from searching ("not asked"): offered after
+        self._pending_offer = ""  # Othos just offered to look this up; the next turn answers (searchgate.offer_reply)
+        self._offer_asked = False  # the answer wasn't clear and Othos asked once ("now, later, or not at all?")
+        self._held_offer = ""    # "not right now": kept for this call, until "go ahead and look that up now"
+        self._code_chat_offer = None  # "Switch to code chat? That ends this call." waiting for a plain yes
+        self._save_next = False  # the next web_search is saved to the library and not read out ("save it for later")
+        self._saved_search = None  # (query, results, news) saved this call, for "what did you find?"
         self._wait_rest = False  # this turn stopped mid-question ("What are its"): no reply until the rest comes
         self._brave_next = False  # the next web search goes to Brave (reviews, after an OpenStreetMap list)
         self._twitch_turns = 0   # Twitch was mentioned this recently (turns left)
@@ -3044,6 +3175,48 @@ class Assistant(Agent):
         self._looking = False    # a look is in progress (one at a time)
         self._last_look = ("", 0.0)  # what the last look said, and when
         self._last_pic = ("", 0.0)   # the last picture (base64 JPEG, memory only), and when
+
+    def _everyday_ask(self, text: str) -> bool:
+        """Decision 2's four kinds that may search without asking first: weather, news, scores, where to buy near me
+        (searchgate.everyday, plus this file's own weather, news and near-me detectors)."""
+        return bool(searchgate.everyday(text) or _ASKS_WEATHER.search(text) or _news_query(text)
+                    or searchctx.says_near_me(text)
+                    or _local_query(text, self._recent_user, getattr(self, "_last_subject", "")))
+
+    def _answer_to_offer(self, chat_ctx, offered: str):
+        """Decision 2: the user's answer to Othos's offer to look something up (searchgate.offer_reply).
+        Returns a line to say, a (query, lead) to search, or None when this turn isn't about an offer.
+        offered: the question code offered to look up last turn ('' when code didn't offer)."""
+        text = self._user_text
+        asked_once, self._offer_asked = self._offer_asked, False
+        model_offered = not offered and _offered_lookup(chat_ctx)
+        if offered or model_offered:
+            kind = searchgate.offer_reply(text)
+            q = offered
+            if model_offered:
+                if kind not in ("save", "later"):
+                    return None     # the model's own offer: a plain yes is searched by the older path in llm_node
+                q = _offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx) or ""
+            if not q or searchgate.self_harm(q):
+                return None
+            log.info("answer to the search offer: %s", kind or "something else")   # the kind only, never the words
+            if kind in ("yes", "save"):
+                self._held_offer, self._save_next = "", kind == "save"
+                return q, ("I'll look that up and save it for you. " if kind == "save" else _lookup_lead(q))
+            if kind == "later":
+                self._held_offer = q
+                return "Okay. Just say \"look that up now\" whenever you want it."
+            if kind == "no":
+                return "Okay."
+            if offered and not asked_once and len(re.findall(r"[\w']+", text)) <= 3 and not _QUESTION.search(text):
+                self._pending_offer, self._offer_asked = q, True     # "Hmm." / "Maybe.": asked once, never twice
+                return "Sorry, should I look that up now, save it for later, or leave it?"
+            # anything else is a new topic: the offer lapses (one kept by "not right now" stays)
+        if self._held_offer and searchgate.brings_back(text) and not searchgate.self_harm(self._held_offer):
+            q, self._held_offer = self._held_offer, ""
+            log.info("search brought back after \"not now\"")
+            return q, _lookup_lead(q)
+        return None
 
     def _wants_more(self, chat_ctx) -> bool:
         """'Yes' to 'Want to hear more?', or a bare 'more' / 'next'."""
@@ -3143,6 +3316,21 @@ class Assistant(Agent):
             allowed = set()   # "What happened to your search?" is answered by code (llm_node), never searched
         if self._wants_more(chat_ctx):
             allowed.add("more_results")
+        self._gated_q = ""
+        if ("web_search" in allowed and not _query_from(self._user_text, chat_ctx)
+                and any(searchgate.this_computer(t) or searchgate.private(t) for t in self._recent_user[-3:])):
+            # "Look it up." after "my computer specs": the model would write the search from the earlier, private turn
+            # (Nov 23 call: it searched the user's name and town)
+            allowed = allowed - {"web_search"}
+            log.info("web search not offered: points back to something private")
+        if "web_search" in allowed and (
+                why := searchgate.why_not(self._user_text, _searched_lately(chat_ctx, SOURCE_LOOKBACK_TURNS),
+                                          everyday_kind=self._everyday_ask(self._user_text))):
+            allowed = allowed - {"web_search"}      # searchgate.py: it only ever takes a search away
+            log.info("web search not offered: %s", why)     # the reason only, never the words
+            if why == "not asked":
+                # Decision 2: answered from what Othos knows, then offered by code ("Want me to look that up?")
+                self._gated_q = _searchable(self._user_text, chat_ctx) or ""
         self._allowed = allowed
         by_name = llm.ToolContext(tools).function_tools
         picked = [t for name, t in by_name.items() if name in allowed]
@@ -3245,6 +3433,26 @@ class Assistant(Agent):
     def _prompt_extras(self) -> str:
         """What the user said about the jokes and what they asked Othos to hold on to, as instruction sentences."""
         return humor.prompt_line(self._humor) + holdon.prompt_line(self._held)
+
+    async def _code_chat_after_pin(self, rid: str, request: str, wait: float = 60.0, poll: float = 0.5) -> None:
+        """Code chat once the owner's PIN approves request `rid` (typed in the Othos window); after `wait` seconds
+        with no approval it's dropped and Othos says so. A wrong PIN approves nothing, so it ends the same way."""
+        deadline = time.monotonic() + wait
+        try:
+            while time.monotonic() < deadline:
+                if await asyncio.to_thread(ownerpin.take, rid, "code_chat"):
+                    self.session.say("Thanks. Opening code chat.")
+                    await _open_code_chat(request, self.session)
+                    return
+                await asyncio.sleep(poll)
+            await asyncio.to_thread(ownerpin.cancel, rid)
+            log.info("owner PIN for code chat: none came, code chat stays closed")
+            self.session.say("I didn't get the owner's PIN, so code chat stays closed.")
+        except asyncio.CancelledError:
+            await asyncio.to_thread(ownerpin.cancel, rid)
+            raise
+        except Exception as e:     # noqa: BLE001  (the call may have ended)
+            log.warning("owner PIN wait for code chat stopped: %s", type(e).__name__)
 
     async def _held_hints(self, msg_id: str, user_text: str) -> str:
         """"I'm permanently disabled", "my pronouns are she/they", "my name is now Jo", "my friend Sam said she...":
@@ -3359,11 +3567,13 @@ class Assistant(Agent):
             # "What are its": cut off mid-question; say nothing and answer it with the rest (_tools_for_turn joins them)
             log.info("unfinished turn: waiting for the rest")
             return
+        offer_then = ""   # Othos's last reply offered to look this up (Decision 2); this turn answers it, or moves on
         if isinstance(last, llm.ChatMessage) and last.role == "user":
             _note_her_sky(self._user_text)  # "it's actually gray outside" beats the reading
+            offer_then, self._pending_offer = self._pending_offer, ""
         if isinstance(last, llm.ChatMessage) and last.role == "user" and _END_CALL.match(self._user_text.strip()):
             # "Othos, end the call": say goodbye, then hang up (code does it)
-            log.info("end call asked for by voice: %r", self._user_text)
+            log.info("end call asked for by voice")     # which command ran, never the words
             self._handoff = asyncio.create_task(_end_call(self.session))
             yield "Okay, ending the call. Bye!"
             return
@@ -3405,18 +3615,58 @@ class Assistant(Agent):
                 log.info("guest mode: side remark after a question; answering the question")
                 self._user_text = _as_othos(next(p for p in reversed(pending) if _addressed(p)))
                 tools, self._allowed = [], set()
+        offer = getattr(self, "_code_chat_offer", None)
+        if isinstance(last, llm.ChatMessage) and last.role == "user" and offer is not None:
+            # the answer to "Switch to code chat? That ends this call." (the user, Nov 22: asked first, a plain yes only)
+            self._code_chat_offer = None
+            ans = _code_chat_answer(self._user_text)
+            log.info("code chat offer answered: %s", ans or "something else")     # the kind only, never the words
+            if ans == "yes" and self._guest:
+                yield "I can only switch to code chat for the owner."
+                return
+            if ans == "yes":
+                log.info("code chat switched by voice")
+                self._handoff = asyncio.create_task(_open_code_chat(offer["request"], self.session))
+                yield ("Opening code chat. See you there." if not offer["request"]
+                       else "Opening code chat with your question.")
+                return
+            if ans == "no":
+                yield "Okay, staying here."
+                return
+            if ans == "unclear" and not offer["again"]:
+                self._code_chat_offer = {**offer, "again": True}      # asked once more, then it lapses
+                yield "I haven't switched. Just say yes if you want code chat."
+                return
+            # anything else ("Yes, but first...", a new question): the call carries on, nothing switched
         if (isinstance(last, llm.ChatMessage) and last.role == "user"
                 and (request := _code_chat_request(self._user_text)) is not None):
             # "Switch to code chat": code handles it; the page ends the call and opens /code
-            log.info("code chat asked for by voice: %r", self._user_text)
-            self._handoff = asyncio.create_task(_open_code_chat(request, self.session))
-            yield "Opening code chat. See you there." if not request else "Opening code chat with your question."
+            log.info("code chat asked for by voice%s", " (with a question)" if request else "")
+            if self._guest:
+                # code chat can change files: never for a guest, yes or no (guest mode: an extra layer, not proof)
+                log.info("code chat refused: guest mode is on")
+                yield "I can only switch to code chat for the owner."
+                return
+            if ownerpin.needs_pin("code_chat"):
+                # any voice reaches this, guests included, so the owner types the PIN in a window (never spoken);
+                # typing it is the confirmation, so there's no spoken question as well
+                rid = await asyncio.to_thread(ownerpin.request, "code_chat")
+                self._handoff = asyncio.create_task(self._code_chat_after_pin(rid, request))
+                yield "That needs the owner's PIN. Type it in the Othos window."
+                return
+            # asked first (the user, Nov 22): a phrase said in passing, or to someone else, must not end the call
+            self._code_chat_offer = {"request": request, "again": False}
+            yield "Switch to code chat? That ends this call." + (" I'll take your question there." if request else "")
             return
+        if isinstance(last, llm.ChatMessage) and last.role == "user":
+            # the workers refuse to start tasks while a guest is in the room (The Smithy's plan, Nov 22). Guest mode
+            # knows a guest only from an introduction or a second voice, so this is an extra layer, not proof.
+            self._workers.guest_on = bool(self._guest)
         if (isinstance(last, llm.ChatMessage) and last.role == "user"
                 and (fs_reply := await asyncio.to_thread(self._workers.handle, self._user_text)) is not None):
             # Firestarter / the Smithy (the CPU workers), handled in code: workers_voice.py
             # ('' = say nothing: a step of a how-to being recorded, howto_recorder.py)
-            log.info("workers by voice: %r", self._user_text)
+            log.info("workers by voice (%s)", "spoke" if fs_reply else "silent")     # never the words
             if fs_reply:
                 yield fs_reply
             return
@@ -3438,6 +3688,42 @@ class Assistant(Agent):
                 yield f"Gaming mode on. {mode.game or 'This game'} doesn't need the graphics card freed, so I'm keeping my normal model."
             return
         if (isinstance(last, llm.ChatMessage) and last.role == "user"
+                and (about := about_othos.kind(self._user_text))):
+            # questions about Othos itself, answered from its own settings by code (Nov 23 call: "what model are you
+            # working on?" got "I don't know"). Before the specs check: "how busy is my computer" isn't its specs.
+            log.info("question about Othos answered by code (%s)", about)
+            try:
+                if about == "model":
+                    g = self._gaming
+                    gaming_cpu = bool(g is not None and g.use_gaming_model)
+                    yield about_othos.model_reply(
+                        g.cfg.gaming_model if gaming_cpu else os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
+                        "ollama" if gaming_cpu or not llm_server.enabled() else "llama-server", gaming_cpu)
+                elif about == "version":
+                    yield await asyncio.to_thread(about_othos.version_reply)
+                elif about == "online":
+                    yield about_othos.online_reply(SPEECH, about_othos.livekit_is_local())
+                else:
+                    yield await asyncio.to_thread(about_othos.busy_reply)
+            except Exception as e:
+                log.info("answering a question about Othos failed: %s", type(e).__name__)
+                yield "I couldn't read that from my settings just now."
+            return
+        if isinstance(last, llm.ChatMessage) and last.role == "user" and (
+                searchgate.this_computer(self._user_text)
+                or (any(searchgate.this_computer(t) for t in self._recent_user[-2:])   # "Yes." may come between
+                    and (_YES_ONLY.match(self._user_text.strip()) or _SEARCH_WORDS.search(self._user_text))
+                    and not _query_from(self._user_text, chat_ctx))):
+            # "What are my computer specs?" (or "Look it up." right after it): read from this PC by code, never searched
+            # (Nov 23 call: the model searched the user's name and town for it)
+            log.info("this computer's specs answered by code")
+            try:
+                yield await asyncio.to_thread(_this_computer_reply)
+            except Exception as e:
+                log.info("reading this computer's specs failed: %s", type(e).__name__)
+                yield "I couldn't read this computer's details just now."
+            return
+        if (isinstance(last, llm.ChatMessage) and last.role == "user"
                 and _WEATHER_NOW.search(self._user_text) and not _WEATHER_LATER.search(self._user_text)
                 and not _PLACE_NAMED.search(self._user_text) and (wx := _weather_reply())):
             # "What's the weather like outside?": the user's town's weather from the call-start check
@@ -3450,13 +3736,40 @@ class Assistant(Agent):
             if (reply := await self._news_followup(self._user_text)) is not None:
                 yield reply
                 return
+            if self._followup_query and (searchgate.self_harm(self._user_text) or searchgate.private(self._user_text)):
+                self._followup_query = ""
             if self._followup_query:  # a question about one story: search it, keep the roundup
                 q, self._followup_query = self._followup_query, ""
                 yield _lookup_lead(self._user_text) + " "
                 yield await self._story_answer(q, self._user_text)
                 return
+        if isinstance(last, llm.ChatMessage) and last.role == "user" and (reply := self._answer_to_offer(chat_ctx, offer_then)):
+            # Decision 2: the answer to "Want me to look that up?": yes, save it for later, not now, or no
+            if isinstance(reply, str):
+                yield reply
+                return
+            q, lead = reply
+            yield lead
+            yield llm.ChatChunk(
+                id="othos-search",
+                delta=llm.ChoiceDelta(role="assistant", tool_calls=[llm.FunctionToolCall(
+                    name="web_search", arguments=json.dumps({"query": q, "count": 4}),
+                    call_id=f"search_{uuid.uuid4().hex[:12]}",
+                )]),
+            )
+            return
+        if (isinstance(last, llm.ChatMessage) and last.role == "user" and self._saved_search
+                and _ASKS_SAVED.search(self._user_text)):
+            # "What did you find?" after "save it for later": the saved results, read out by code
+            q, results, news = self._saved_search
+            self._results, self._news, self._cursor = list(results), news, 0
+            text = self._read_page(0, READOUT_COUNT, f"Here's what I saved about {q}.")
+            self._verbatim = False   # spoken here, not as a tool's output
+            yield text
+            return
         if (isinstance(last, llm.ChatMessage) and last.role == "user" and self._offered_web
-                and _YES.match(self._user_text)):
+                and _YES.match(self._user_text) and not _STOP.match(self._user_text.strip())
+                and searchgate.go_ahead(self._user_text) and not searchgate.self_harm(self._offered_web)):
             # "Yes" to "Want me to search the web?" after a Q and A answer: Tavily this time
             asked_web = next((i.text_content or "" for i in reversed(chat_ctx.items[:-1])
                               if isinstance(i, llm.ChatMessage) and i.role == "assistant"), "")
@@ -3473,8 +3786,9 @@ class Assistant(Agent):
                 )
                 return
         if (isinstance(last, llm.ChatMessage) and last.role == "user" and _YES_ONLY.match(self._user_text.strip())
-                and _offered_lookup(chat_ctx)
-                and (q := _offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx))):
+                and searchgate.go_ahead(self._user_text) and _offered_lookup(chat_ctx)
+                and (q := _offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx))
+                and not searchgate.self_harm(q)):
             # "Please do." to the model's own "Can I look that up for you?": search the question it offered to look
             # up (Nov 19 call: two yeses never searched, then the model said "Let me check..." without searching)
             log.info("search after a yes to Othos's offer: %r", q)
@@ -3495,6 +3809,7 @@ class Assistant(Agent):
         if (isinstance(last, llm.ChatMessage) and last.role == "user"
                 and _ASKED_WHAT_TO_SEARCH.search(_last_said(chat_ctx))
                 and not _YES_ONLY.match(self._user_text.strip()) and not _NOTHING_TO_SEARCH.match(self._user_text)
+                and not searchgate.not_a_topic(self._user_text)
                 and (q := _local_query(self._user_text, self._recent_user, getattr(self, "_last_subject", ""))
                      or _query_from(self._user_text, chat_ctx) or _bare_topic(self._user_text))):
             # "What would you like me to search for?" -> "Broadforks.": search it (Nov 20, 8:47 call: "I don't know
@@ -3521,8 +3836,8 @@ class Assistant(Agent):
             self._offered_web = "" if not _YES.match(self._user_text) else self._offered_web
         if (isinstance(last, llm.ChatMessage) and last.role == "user" and self._results and not self._news
                 and (_ASKS_SOURCE.search(self._user_text) or _ASKS_WHERE_FROM.search(self._user_text))
-                and not _SEARCH_WORDS.search(self._user_text)):
-            # "Can you reference the source?" after a search answer: the real sites, said by
+                and (not _SEARCH_WORDS.search(self._user_text) or searchgate.why_not(self._user_text) == "not a search")):
+            # "Can you reference the source?" / "the sources for the last search?" after a search answer: the real sites, said by
             # code (the model made up "The Spruce, Gardeners.com" on the Nov 10 call)
             sites = list(dict.fromkeys(_source_name(r.get("url", "")) for r in self._results[:4] if r.get("url")))
             if sites:
@@ -3713,6 +4028,7 @@ class Assistant(Agent):
         claimf = _ClaimFilter() if isinstance(last, llm.ChatMessage) and last.role == "user" else None
 
         toolf = _ToolNameFilter()    # "web_search" is never said out loud (Nov 21, 01:47 call)
+        said: list[str] = []         # what was spoken this turn (did the model already offer to look it up?)
 
         def speak(text: str) -> str:
             if greeting:
@@ -3720,7 +4036,9 @@ class Assistant(Agent):
             text = namef.feed(text) if namef else text
             text = claimf.feed(text) if claimf and text else text
             text = toolf.feed(text) if text else text
-            return timef.feed(text) if timef and text else text
+            text = timef.feed(text) if timef and text else text
+            said.append(text or "")
+            return text
 
         def speak_rest() -> str:
             rest = namef.flush() if namef else ""
@@ -3728,7 +4046,9 @@ class Assistant(Agent):
                 rest = (claimf.feed(rest) if rest else "") + claimf.flush()
             rest = (toolf.feed(rest) if rest else "") + toolf.flush()
             rest = timef.feed(rest) if timef and rest else rest
-            return rest + (timef.flush() if timef else "")
+            rest += timef.flush() if timef else ""
+            said.append(rest)
+            return rest
 
         held = ""
         mode = None  # None = undecided, "speech" = normal reply, "leak" = tool-call text
@@ -3787,15 +4107,26 @@ class Assistant(Agent):
                             yield out
                         held = ""
 
-        if mode is None and not claimed and not self._allowed and not called and _claim_state(held) == "yes":
+        if mode is None and not claimed and not self._allowed and not called and _claim_state(held, final=True) == "yes":
             claimed = True   # a short reply that was only "Let me check."
         if claimed:
             # the model said it was searching, but no search was offered or run (Nov 19 call: "Let me check... Ah, it
             # looks like I don't have the latest information"): run the search it promised, or say none was run
-            q = _searchable(self._user_text, chat_ctx) if not _YES_ONLY.match(self._user_text.strip()) else None
-            q = q or (_offer_topic(chat_ctx) or self._earlier_local(chat_ctx)
-                      if _YES_ONLY.match(self._user_text.strip()) else None) \
-                or _earlier_question(chat_ctx)
+            # a yes, or a wordier one right after an offer ("Sure, if you can find it, that'd help me.")
+            yes = bool(_YES_ONLY.match(self._user_text.strip()) or (_YES.match(self._user_text) and _offered_lookup(chat_ctx)
+                                                                    and searchgate.offer_reply(self._user_text) != "later")
+                       ) and searchgate.go_ahead(self._user_text)
+            q = None if yes or searchgate.why_not(self._user_text) else _searchable(self._user_text, chat_ctx)
+            q = q or (_offer_topic(chat_ctx) or self._earlier_local(chat_ctx) if yes else None) \
+                or _earlier_question(chat_ctx, consented=yes and _offered_lookup(chat_ctx))
+            if q and searchgate.self_harm(q):
+                q = None
+            if not q and self._gated_q:
+                # Decision 2: the question wasn't asked as a search; offer it instead of searching unasked
+                self._pending_offer, self._gated_q = self._gated_q, ""
+                log.info("model claimed a lookup on a turn not asked as a search; offered instead")
+                yield "I haven't looked that up yet. Want me to?"
+                return
             if not q:
                 log.info("model claimed a lookup with nothing to search; said so instead")
                 yield "I haven't looked anything up yet. What would you like me to search for?"
@@ -3830,6 +4161,12 @@ class Assistant(Agent):
         if mode != "leak":
             if rest := speak_rest():
                 yield rest
+            if self._gated_q and not called and isinstance(last, llm.ChatMessage) and last.role == "user":
+                # Decision 2: answered from what Othos knows; the offer is said by code (no model time), once
+                if not _OFFERS_LOOKUP.search("".join(said)):
+                    yield " Want me to look that up?"
+                self._pending_offer, self._gated_q = self._gated_q, ""
+                log.info("offered to look it up")
             return
 
         names = set(llm.ToolContext(tools).function_tools)
@@ -3905,16 +4242,59 @@ class Assistant(Agent):
             query: Short search query, no personal details.
             count: Results to read, default 4.
         """
+        save, self._save_next = getattr(self, "_save_next", False), False
+        before = self._results
+        reply = await self._web_search(query, count)
+        if not save:
+            return reply
+        if self._results is before or not self._results:
+            return reply          # nothing new was found: say what happened instead
+        return self._save_found(query)
+
+    def _save_found(self, query: str) -> str:
+        """'Search it, but save it for later' (Decision 2, the user, Nov 22): the results go to the user's library as one
+        page (library\\saved-searches\\), kept for "what did you find?" this call and found by later searches."""
+        q = re.sub(r"\s+", " ", query).strip()
+        results = list(self._results)
+        self._saved_search = (q, results, self._news)
+        lines = [f"Saved search: {q}", ""]
+        for r in results[:8]:
+            url = r.get("url", "")
+            lines.append(f"- {_headline(r)}: {_clean_text(r.get('content', ''))[:600]}" + (f" ({url})" if url else ""))
+        slug = time.strftime("%Y-%m-%d-%H%M-") + re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-")[:50]
+        first = next((r.get("url", "") for r in results if r.get("url", "").startswith("http")), "")
+        try:
+            library.add_page("saved-searches", slug or "search", f"Saved search: {q}", first, "\n".join(lines),
+                             licence="web pages, for your own reference")
+            log.info("search saved to the library (%d results)", len(results))   # never the words
+            where = " in your library"
+        except Exception as e:
+            log.info("saving the search failed: %s", type(e).__name__)
+            where = " for this call"
+        self._verbatim, self._say_first = True, ""
+        return f"Done, I've saved it{where}. Ask me \"what did you find?\" when you want it."
+
+    async def _web_search(self, query: str, count) -> str:
         user = self._user_text
+        if searchgate.self_harm(query) or searchgate.self_harm(user or ""):
+            self._verbatim = True
+            log.info("web_search refused: self-harm")
+            return "I won't look that up on the web."
         asked_n = _count_from(user)
         count = max(1, min(asked_n or _to_int(count, 4), MAX_PAGE))
-        clean, dates = _dated_query(_clean_query(query, user))  # "yesterday's game" -> "November 8, 2026 game"
+        stripped = _strip_personal(_clean_query(query, user), user)   # never the user's name or town, unless said
+        if not stripped:
+            self._verbatim = True
+            log.info("web_search refused: nothing left after taking out personal words")
+            return "I won't search for that: it was only about you, and that stays on this computer."
+        clean, dates = _dated_query(stripped)  # "yesterday's game" -> "November 8, 2026 game"
         topic = ""
         local_ask = bool(user) and searchctx.wants_local(user, clean)   # "near me", "in my area", "local"
         if user and not _WEATHER_TOPIC.search(clean):
             # "What are any good recommendations?" after "I'm looking for a butcher in my area": keep the topic,
             # and "near me" / "local" becomes the user's city and state (searchctx.py)
-            clean, topic = searchctx.resolve(clean, user, self._recent_user, HOME_LOCATION,
+            clean, topic = searchctx.resolve(clean, user, [t for t in self._recent_user if not searchgate.private(t)],
+                                              HOME_LOCATION,
                                               getattr(self, "_last_subject", ""))
         if (HOME_LOCATION and _WEATHER_TOPIC.search(clean) and not _PLACE_NAMED.search(user or "")
                 and not _PLACE_NAMED.search(clean) and not sources.topic_of(f"{user} {clean}")):
@@ -4783,6 +5163,17 @@ class Assistant(Agent):
             limit: Max notes, default 5.
         """
         limit = max(1, min(int(limit or 5), 8))
+        if re.search(r"\b(?:saved?|search(?:ed|es)?|looked up)\b", self._user_text or "", re.I) and library.available():
+            # "What did I save about broadforks?": searches saved for later (Decision 2) are library pages
+            try:
+                hits = await asyncio.wait_for(asyncio.to_thread(library.search, query, "saved-searches", 2), timeout=4)
+            except Exception as e:
+                log.info("saved-search lookup failed: %s", type(e).__name__)
+                hits = []
+            if hits:
+                log.info("notes search: %d saved search(es) found", len(hits))
+                return "\n".join(f"[saved search, {h['fetched']}] {h['title']}: {_clean_text(h['text'])[:500]}"
+                                 for h in hits) + "\nSay these came from a search the user saved, and when."
         user_name = {w.lower() for w in re.findall(r"address the user as (\w+)", load_profile(), re.I)}
         if _user_name():
             user_name.add(_user_name().lower())
@@ -4982,38 +5373,94 @@ def _make_tts():
 CALL_ON_FILE = BASE_DIR / "state" / "call-on.json"
 CALL_ON_BEAT_S = 10
 CALL_ON_STALE_S = 60   # (read by worker_shared.call_on; kept here so both sides agree)
+CALL_ON_RETRY_S = 1.5  # a worker reading the file holds it for milliseconds; Windows won't replace or delete it then
+_call_on_lock = threading.Lock()        # LiveKit runs calls as threads of one process on Windows
+_calls_on: set["_CallOn"] = set()       # this process's calls that haven't ended
 
 
-def _call_on_write() -> None:
-    CALL_ON_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CALL_ON_FILE.with_name(CALL_ON_FILE.name + ".tmp")
-    tmp.write_text(json.dumps({"ts": time.time(), "pid": os.getpid(), "stale_after_s": CALL_ON_STALE_S}),
-                   encoding="utf-8")
-    os.replace(tmp, CALL_ON_FILE)          # whole or not at all: a reader never sees half a file
+class _CallOn:
+    """One call's hold on the flag. Writes and the clear take turns, so a write can't land after the hang-up, and the
+    flag comes off only when this process's last call ends (another process's flag is left alone)."""
 
+    def __init__(self):
+        self._beat: asyncio.Task | None = None
+        with _call_on_lock:
+            _calls_on.add(self)
 
-def _call_on_clear() -> None:
-    """Removes the file if this process wrote it (another call's file is left alone)."""
-    try:
-        if json.loads(CALL_ON_FILE.read_text(encoding="utf-8")).get("pid") == os.getpid():
-            CALL_ON_FILE.unlink()
+    def write(self) -> bool:
+        with _call_on_lock:
+            if self not in _calls_on:
+                return False                # already hung up
+            CALL_ON_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CALL_ON_FILE.with_name(CALL_ON_FILE.name + ".tmp")
+            data = json.dumps({"ts": time.time(), "pid": os.getpid(), "stale_after_s": CALL_ON_STALE_S})
+            try:
+                # whole or not at all: a reader never sees half a file
+                _while_held_open(lambda: (tmp.write_text(data, encoding="utf-8"), os.replace(tmp, CALL_ON_FILE)))
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        return True
+
+    def clear(self) -> None:
+        with _call_on_lock:
+            _calls_on.discard(self)
+            if _calls_on:
+                return                      # another call in this process is still on
+            try:
+                if json.loads(CALL_ON_FILE.read_text(encoding="utf-8")).get("pid") != os.getpid():
+                    return
+            except FileNotFoundError:
+                return
+            except (OSError, ValueError) as e:
+                log.info("call-on flag unreadable at hang-up: %s", type(e).__name__)
+            try:
+                _while_held_open(lambda: CALL_ON_FILE.unlink(missing_ok=True))
+            except OSError:
+                # a reader is keeping it open: it can still be written, and ts 0 reads as "no call"
+                try:
+                    CALL_ON_FILE.write_text(json.dumps({"ts": 0, "pid": os.getpid()}), encoding="utf-8")
+                except OSError as e:
+                    log.warning("call-on flag not cleared (it goes stale in %d s): %s", CALL_ON_STALE_S, type(e).__name__)
+                    return
             log.info("call-on flag cleared")
-    except (OSError, ValueError):
-        pass
+
+    async def _run(self) -> None:
+        first = True
+        while True:
+            try:
+                if not await asyncio.to_thread(self.write):
+                    return
+                if first:
+                    log.info("call-on flag set (workers hold their heavy steps during the call)")
+                    first = False
+            except OSError as e:
+                log.info("call-on flag not written: %s", type(e).__name__)
+            await asyncio.sleep(CALL_ON_BEAT_S)
+
+    def start(self) -> None:
+        self._beat = asyncio.create_task(self._run())
+
+    async def end(self) -> None:
+        if self._beat is not None:
+            self._beat.cancel()
+        await asyncio.to_thread(self.clear)
 
 
-async def _call_on_heartbeat() -> None:
-    """Refreshes the call-on file every CALL_ON_BEAT_S seconds for as long as the call runs."""
-    first = True
+def _while_held_open(do) -> None:
+    """Runs do(), trying again for up to CALL_ON_RETRY_S while someone has the file open."""
+    give_up = time.monotonic() + CALL_ON_RETRY_S
     while True:
         try:
-            await asyncio.to_thread(_call_on_write)
-            if first:
-                log.info("call-on flag set (workers hold their heavy steps during the call)")
-                first = False
-        except OSError as e:
-            log.info("call-on flag not written: %s", type(e).__name__)
-        await asyncio.sleep(CALL_ON_BEAT_S)
+            do()
+            return
+        except PermissionError:
+            if time.monotonic() >= give_up:
+                raise
+            time.sleep(0.03)
 
 
 @server.rtc_session()
@@ -5102,12 +5549,9 @@ async def entrypoint(ctx: JobContext):
     weather_task = asyncio.create_task(_fetch_weather())  # runs while the call connects
     usage_task = asyncio.create_task(sources.tavily_usage())  # this month's Tavily credits (free check)
     # "calls come first": the workers hold their heavy steps while this file is fresh (worker_shared.call_on)
-    call_beat = asyncio.create_task(_call_on_heartbeat())
-
-    async def end_call_on() -> None:
-        call_beat.cancel()
-        _call_on_clear()
-    ctx.add_shutdown_callback(end_call_on)
+    call_flag = _CallOn()
+    ctx.add_shutdown_callback(call_flag.end)
+    call_flag.start()
     await session.start(room=ctx.room, agent=assistant)
     monitor.start()
 

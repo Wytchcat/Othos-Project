@@ -167,7 +167,12 @@ _EXPAND = re.compile(r"\b(?:expand on|elaborate|explain|what do you mean|what di
                      r"can't|couldn't)|how come|what happened)\b", re.I)
 _ABOUT_CHECK = re.compile(r"\b(?:local model|your model|language model|memory|slow|sluggish|reach(?:ing)?|"
                           r"not at your best|a bit off|processor|cpu|errors?|starting up|thinking)\b", re.I)
-_POINTS_BACK = re.compile(r"\b(?:that|it|this)\b", re.I)
+# "expand on that", "why is that?", "what do you mean by that": not "Why is it raining?" or "Why is that dog barking?"
+_POINTS_BACK = re.compile(r"\b(?:that|this|it)(?:\s+(?:please|for me|othos|a (?:bit|little)(?: more)?))*\W*$", re.I)
+_BARE_FOLLOW_UP = re.compile(
+    r"^\W*(?:(?:okay|ok|so|well|othos|sorry|and|but)\W+)*(?:(?:can|could|would) you (?:please )?)?(?:expand|elaborate|"
+    r"explain|tell me more|how come|what (?:do|did) you mean|what happened|why(?: is| was)? that|"
+    r"what(?:'s| is| was) (?:wrong|going on|the (?:problem|issue|matter)))(?:\s+(?:please|exactly|othos))*\W*$", re.I)
 
 
 def asks_more(text: str, right_after: bool = False) -> bool:
@@ -176,7 +181,7 @@ def asks_more(text: str, right_after: bool = False) -> bool:
     t = text or ""
     if not _EXPAND.search(t):
         return False
-    return bool(_ABOUT_CHECK.search(t) or (right_after and (_POINTS_BACK.search(t) or len(t.split()) <= 5)))
+    return bool(_ABOUT_CHECK.search(t) or (right_after and (_POINTS_BACK.search(t) or _BARE_FOLLOW_UP.match(t))))
 
 
 def explain(then: dict, now: dict) -> str:

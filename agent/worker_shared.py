@@ -84,19 +84,21 @@ RULES = ("You cannot run code, send, publish, install or change anything, and yo
 # ---------------------------------------------------------------- the Yes/No gate
 _YES = re.compile(r"^\W*(?:(?:othos|osos)\W+)?(?:yes|yeah|yep|yup|do it|go ahead|ok(?:ay)?|sure|please do)\b", re.I)
 _NO = re.compile(r"\b(?:no|nope|don't|do not|cancel|never mind|wait|stop)\b", re.I)
-# "keep it" / "discard it" are a yes only to the question that asked for that action (Nov 18; the Nov 13
-# review: both were a yes to any question, so "discard it" to "Keep task 12?" kept it, and to a plan built it)
-_SAYS = {"kept": re.compile(r"^\W*(?:(?:othos|osos)\W+)?(?:(?:yes|yeah|yep|ok(?:ay)?)\W+)?keep (?:it|that|them)\b", re.I),
-         "discarded": re.compile(r"^\W*(?:(?:othos|osos)\W+)?(?:(?:yes|yeah|yep|ok(?:ay)?)\W+)?(?:discard|delete|bin|scrap) (?:it|that|them)\b", re.I)}
-_OTHER = {"kept": re.compile(r"\b(?:discard|delete|bin|scrap|throw\w* (?:it )?away|get rid)", re.I),
-          "discarded": re.compile(r"\b(?:keep|kept|save|accept)\b", re.I)}
-# "keep task 69" / "accept task 69" / "discard task 69": a yes only when the number is the task being decided
-# (Nov 20: "Keep task 68" and "Accept task 68" were refused; a different number, "keep task 12", is asked again)
-_TASK_N = r"\W+(?:smithy\W+|firestarter\W+)?task\W+(?:number\W+)?(\d+)\W*$"
-_SAYS_TASK = {"kept": re.compile(r"^\W*(?:(?:othos|osos)\W+)?(?:(?:yes|yeah|yep|ok(?:ay)?)\W+)?(?:keep|accept)"
-                                 + _TASK_N, re.I),
-              "discarded": re.compile(r"^\W*(?:(?:othos|osos)\W+)?(?:(?:yes|yeah|yep|ok(?:ay)?)\W+)?"
-                                      r"(?:discard|delete|bin|scrap)" + _TASK_N, re.I)}
+# A keep/discard question takes a WHOLE reply only (Nov 21: any reply starting yes, okay or sure was a yes, so
+# "Okay, what does task 68 do?" kept it and "Yes, keep task 12 please" kept 68): a yes by itself, "keep it", or
+# "keep/accept task N" for the task being decided, with at most a name or a please/thanks around it. Nothing else.
+_SAID_YES = r"(?:yes|yeah|yep|yup|ok|okay|sure|do it|go ahead|please do)"
+_AROUND = r"(?: (?:please|thanks|thank you|othos|osos))*"
+_BARE_YES = re.compile(rf"(?:(?:othos|osos) )?{_SAID_YES}{_AROUND}")
+_N = r"(?:(?:smithy|firestarter) )?(?:task )?(?:number )?(\d+)"
+_ACTION = {v: re.compile(rf"(?:(?:othos|osos) )?(?:{_SAID_YES}(?: and)? )?(?:please )?(?:{act}){_AROUND}") for v, act in {
+    "kept": rf"keep (?:it|that|them)|(?:keep|accept) {_N}",
+    "discarded": rf"(?:discard|delete|bin|scrap) (?:(?:it|that|them)|{_N})",
+    # "Shall I start it?" for a task started by voice (precept 2, Nov 21): the same whole replies, nothing added;
+    # the empty-able group stands for a task number, which a start never has (group 1 is None)
+    "start": r"(?:start|queue|send) (?:it|that)(?: (?:now|off))?(\d+)?"}.items()}
+_STARTS_ANSWER = re.compile(r"^\W*(?:(?:othos|osos)\W+)?(?:yes|yeah|yep|yup|ok|okay|sure|keep|accept|discard|delete|bin|"
+                            r"scrap|start|go ahead|do it)\b", re.I)
 # a task number spoken in words, 0-999 ("sixty eight", "sixty-eight", "a hundred and five", "one oh five"), as
 # speech-to-text may write it (Nov 21, Othos main's note: only digits counted, so the user was asked again)
 _UNITS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine".split())} | {"oh": 0}
@@ -141,21 +143,31 @@ def _task_digits(text: str) -> str:
 
 def answer(transcript: str, verdict: str | None = None, task: int | None = None) -> str | None:
     """'yes', 'no', or None for the user's reply to a yes/no question. Any 'no' word wins.
-    verdict ('kept' or 'discarded') is what a keep/discard question asked: its own words ("keep it" to a keep
-    question) are a yes, and a reply naming the other action ("yes, discard it" to "Keep task 12?") is None,
-    so it's asked again. Without a verdict, "keep it" and "discard it" are None.
-    task: the number of the task being decided; then "keep task N" / "accept task N" (or "discard task N") is a
-    yes when N is that task, and None (asked again) when it's another one or no task is given."""
+    verdict ('kept' or 'discarded', a keep/discard question; 'start', "Shall I start it?"): only a whole reply is a
+    yes (_BARE_YES, _ACTION); a
+    question, a condition, anything added or the other action is None, so nothing changes and it's asked again.
+    task: the number of the task being decided; "keep task N" is a yes only when N is that task.
+    Without a verdict (other yes/no questions): a reply starting with a yes word is a yes, as before."""
     text = (transcript or "").strip()
     if _NO.search(text):
         return "no"
-    if verdict in _OTHER and _OTHER[verdict].search(text):
+    if verdict is None:
+        return "yes" if _YES.search(text) else None
+    if verdict not in _ACTION or "?" in text:
         return None
-    if verdict in _SAYS_TASK and (m := _SAYS_TASK[verdict].search(_task_digits(text))):
-        return "yes" if task is not None and int(m.group(1)) == int(task) else None
-    if verdict in _SAYS and _SAYS[verdict].search(text):
+    said = " ".join(re.findall(r"[^\W_]+(?:'[^\W_]+)?", _task_digits(text).lower().replace("\u2019", "'")))
+    if _BARE_YES.fullmatch(said):
         return "yes"
-    return "yes" if _YES.search(text) else None
+    m = _ACTION[verdict].fullmatch(said)
+    if not m:
+        return None
+    return "yes" if m.group(1) is None or (task is not None and int(m.group(1)) == int(task)) else None
+
+
+def unclear_answer(transcript: str) -> bool:
+    """A reply to a keep/discard question that begins like an answer but isn't one: said so, never acted on."""
+    text = (transcript or "").strip()
+    return "?" not in text and bool(_STARTS_ANSWER.search(text))
 
 
 # ---------------------------------------------------------------- what may go to a model
@@ -257,6 +269,20 @@ def call_on(path: Path | None = None, now: float | None = None) -> bool:
     return 0 <= (time.time() if now is None else now) - ts <= fresh
 
 
+# set by the worker round a task: beat(seconds held since the last beat) keeps its heartbeat, stops the hold's time
+# counting against the task's limit, and raises when the task is cancelled (Nov 21: the code checkers had none)
+_WHILE_HELD: ContextVar = ContextVar("while_held", default=None)
+
+
+@contextmanager
+def while_held(beat):
+    token = _WHILE_HELD.set(beat)
+    try:
+        yield
+    finally:
+        _WHILE_HELD.reset(token)
+
+
 def wait_while_call(what: str, note=None, should_stop=None, poll: float = 5.0, most: float = 3600.0,
                     path: Path | None = None) -> float:
     """At a step boundary, before a heavy local step (`what`, in words): wait while a call is on, at most `most`
@@ -266,11 +292,18 @@ def wait_while_call(what: str, note=None, should_stop=None, poll: float = 5.0, m
         return 0.0
     if note:
         note(f"Holding {what} until your call ends (calls come first).")
-    start = time.monotonic()
+    start = last = time.monotonic()
+    beat = _WHILE_HELD.get()
     while call_on(path) and time.monotonic() - start < most:
-        if should_stop:
+        now = time.monotonic()
+        if beat:
+            beat(now - last)
+        elif should_stop:
             should_stop(0)
+        last = now
         time.sleep(poll)
+    if beat:
+        beat(time.monotonic() - last)
     waited = time.monotonic() - start
     if note:
         note(f"{'The call ended' if not call_on(path) else 'Still on a call after the longest hold'}; carrying on "

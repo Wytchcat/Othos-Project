@@ -27,7 +27,7 @@
 </nav>
 <main>
 <h1>The Smithy: what it may read and what it never does</h1>
-<p class="lead">The Smithy reads only the code you allow it to read, and it never changes your computer. This page says exactly where those limits are.</p>
+<p class="lead">The Smithy reads only the code you allow it to read, and it never runs what it writes on your computer. This page says exactly where those limits are.</p>
 
 <h2>What it may read</h2>
 <p>It reads files only from the folders you list as <code>code_folders</code> in <code>agent\smithy.json</code>. Nothing outside those folders is read.</p>
@@ -42,10 +42,11 @@
 <h2>What it never does</h2>
 <ul>
   <li>It never applies a change to your files.</li>
-  <li>It never runs a program, a script, or a test on your behalf.</li>
+  <li>It never runs a program or a script it wrote on your own computer.</li>
   <li>It never installs anything.</li>
   <li>It never sends, posts, or deletes anything on your behalf.</li>
 </ul>
+<p>The Smithy checks each draft with tools that read the code without running it. If you switch on Windows Sandbox testing, it also runs the draft's tests inside Windows Sandbox: a sealed, throwaway copy of Windows with no network, which is wiped afterwards. Your own PC never runs the draft.</p>
 <p>Its results are only drafts. You read them, then make any change yourself.</p>
 
 <h2>What leaves your PC</h2>

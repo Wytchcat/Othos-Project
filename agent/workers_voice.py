@@ -128,6 +128,28 @@ _UPDATE = re.compile(
 _NAMED = re.compile(r"(?<!\ba )(?<!\ban )\b(?:smith(?:y|ey|ee)|smitt(?:y|ie|ee)|fire\s*starter)\b(?!s\b)", re.I)
 # ...and the sentence asks something
 _ASKS = re.compile(r"\?|\b(?:update|status|progress|doing|working|ready|done|finished|how|what|any|news|tell\s+me)\b", re.I)
+# ...and it really is asked, not just mentioned (Nov 23 call: "We've made some advancements with the Smithy. And some
+# advancements on another project I'm working on." read out the Smithy's status; "working" counted as asking).
+# A part of the sentence that ends in "?", starts like a question or a request, or is a short "Smithy status".
+_ASK_START = re.compile(
+    r"^\W*(?:(?:so|and|okay|ok|hey|well|um|uh|yes|yeah|othos|then)\W+)*"
+    r"(?:what|what'?s|whats|how|how'?s|is|are|was|were|has|have|did|does|do|any|anything|can|could|would|will|"
+    r"which|when|where|why|tell\s+me|give\s+me|update\s+me|fill\s+me\s+in|catch\s+me\s+up|let\s+me\s+know|"
+    r"i'?d\s+like|i\s+want|i\s+need|let'?s\s+hear|check)\b", re.I)
+_ASK_SHORT = re.compile(r"\b(?:status|updates?|progress|news)\b", re.I)
+
+
+def _asking(text: str) -> bool:
+    """True when some part of the turn asks (a question, or "give me / tell me / Smithy status"), not only mentions."""
+    for part in re.split(r"(?<=[.!?])\s+|[,;:]\s*", (text or "").replace("’", "'")):
+        part = part.strip()
+        if not part:
+            continue
+        if part.endswith("?") or _ASK_START.match(part):
+            return True
+        if len(re.findall(r"[\w']+", part)) <= 4 and _ASK_SHORT.search(part):
+            return True
+    return False
 _PAUSED = re.compile(r"\bis\s+any(?:thing|\s+task)\s+paused|\bis\s+(?:the\s+worker\s+)?paused|\bare\s+(?:the\s+)?workers\s+paused", re.I)
 # Which result the user means: "task 3", "result 3", and the natural ways round it, "the
 # results of task 3", "the review for task 3", "task 3's results" (Nov 12 call: "read
@@ -388,6 +410,22 @@ def open_app(key: str) -> bool:
     return True
 
 
+def _start_offer(q: Queue, title: str, params: dict, provider: str | None) -> str:
+    """"Shall I start it?" for a Smithy task started by voice: what would be sent, and where (precept 2, Nov 21:
+    a review, fix, script, check or follow-up was queued at once, and went to cloud models with nobody asked)."""
+    cfg = worker_shared.load_json(Path(__file__).parent / "smithy.json")
+    if provider:
+        where = f"using {worker_cloud.PROVIDERS[provider].spoken}"
+    elif not str((cfg.get("cloud") or {}).get("default") or ""):
+        where = "on this computer"
+    else:
+        where = "using cloud models"
+    asked = " ".join(str(params.get("request") or params.get("question") or params.get("text") or "").split()[:16])
+    what = Path(params["path"]).name if params.get("path") else ""
+    said = ", ".join(x for x in (what, f'"{asked}"' if asked else "") if x) or title
+    return f"I'd send this to {q.name}, {where}: {title}, {said}. Shall I start it?"
+
+
 def _closed_offer(q: Queue) -> str:
     """What to say when a worker isn't running: an offer to open its app, or why it can't."""
     if app_open(q.key):
@@ -458,6 +496,9 @@ class WorkersVoice:
         self.pending: tuple[Queue, int, str] | None = None          # (queue, task, "kept"/"discarded")
         self.pending_out: tuple[Queue, int] | None = None           # a task waiting for free tokens: asked
         self.pending_open: dict | None = None                       # "Shall I open it and queue this?"
+        # True while guest mode is on (agent.py sets it before each turn): Smithy tasks aren't started by voice
+        # then. A small extra layer only: Othos can't tell voices apart (precept 2, Nov 21)
+        self.guest_on = False
         self._asked_out: set[tuple[str, int]] = set()                # asked once per task
         self._announcer: asyncio.Task | None = None
         self.howto = howto_recorder.Recorder()                      # picks up a recording left running
@@ -511,6 +552,10 @@ class WorkersVoice:
                         f"{_name(q, job_id)} isn't waiting for review any more, so I left it.")
             if ans == "no":
                 return f"Okay, I've left {_name(q, job_id)} as it is."
+            if worker_shared.unclear_answer(text):     # begins like a yes but says more: nothing changes, asked again
+                self.pending = pending
+                word = "keep" if verdict == "kept" else "discard"
+                return f"I haven't changed {_name(q, job_id)}. If you want me to, just say {word} it."
         if reading and _REST.search(text):
             return self._next_piece(*reading)
         text, self._provider = _take_provider(text)        # "..., using DeepSeek, ..." (worker_cloud.py)
@@ -557,7 +602,7 @@ class WorkersVoice:
         if m := _TASK_START.search(t):
             return self._start((m.group("rest") or "").strip(" \t\n.,:;!?"), who)
         named = bool(who and _NAMED.search(text))
-        if _UPDATE.search(t) and (named or re.search(r"\b(?:tasks?|workers?|reviews?|results?)\b", t, re.I)):
+        if _UPDATE.search(t) and _asking(text) and (named or re.search(r"\b(?:tasks?|workers?|reviews?|results?)\b", t, re.I)):
             return self._status(who if named else None)
         if (m := _TASK_N.search(t)) and (named or _TASK_WORDS.search(t)):
             got = self._pick(who, _first(m))
@@ -566,7 +611,7 @@ class WorkersVoice:
                 return f"For {n}, you can say read me, show me, keep, or discard {n}."
             if "?" in got:                                       # "Smithy task 2 or Firestarter task 2?"
                 return got
-        if named and _ASKS.search(text):
+        if named and _ASKS.search(text) and _asking(text):
             # the worker was named in a question and nothing above matched: answer from
             # the queue, never the model (Nov 12 call: "the Smithy has a review ready, can
             # you give me an update?" went to the model, which made up a woodcarving shop)
@@ -602,10 +647,12 @@ class WorkersVoice:
     def _howto_write_up(self, folder) -> str:
         if not HAS_FIRESTARTER:
             return NO_FIRESTARTER
+        q = FIRESTARTER
+        if refused := self._guest_refusal(q):
+            return refused
         folder = folder or howto_recorder.latest_unwritten()
         if folder is None:
             return "There's no recorded how-to waiting for a write-up."
-        q = FIRESTARTER
         if not q.running():
             return "When Firestarter is open, say: Firestarter, write up the how-to."
         jt = worker_jobs.REGISTRY["howto"]
@@ -674,6 +721,8 @@ class WorkersVoice:
             return ("That's coding, which is the Smithy's job." if target == "smithy"
                     else "That's site work, which is Firestarter's job.")
         q = QUEUES[target]
+        if refused := self._guest_refusal(q):
+            return refused
         if kind in ("review", "fix"):
             path, request, problem = self._file_and_request(arg, need_request=(kind == "fix"))
             if problem:
@@ -707,10 +756,25 @@ class WorkersVoice:
             if said.endswith("?"):
                 self.pending_open = {"q": q, "kind": kind, "params": params, "provider": provider}
             return said
+        if target == "smithy":                         # asked first, never queued at once (precept 2)
+            self.pending_open = {"q": q, "kind": kind, "params": params, "provider": provider}
+            return _start_offer(q, REGISTRIES[target][kind].title(params), params, provider)
         return self._queue_it(q, kind, params, provider)
+
+    def _guest_refusal(self, q: Queue) -> str | None:
+        """Guest mode is on (agent.py sets guest_on each turn): no task starts by voice, for either worker. Checked when
+        a start is asked for AND again where every voice task is queued, since a yes can come turns after the offer
+        (The Smithy's note, Nov 22). Guest mode knows a guest only from an introduction: an extra layer, not proof."""
+        if not getattr(self, "guest_on", False):
+            return None
+        log.info("a voice task start was refused: guest mode is on")     # never the words
+        return ("I can only start Smithy tasks for the owner." if q.key == "smithy"
+                else "I can only start site tasks for the owner.")
 
     def _queue_it(self, q: Queue, kind: str, params: dict, provider: str | None, opened: bool = False,
                   parent_id: int | None = None) -> str:
+        if refused := self._guest_refusal(q):
+            return refused          # the last line: every voice-started task comes through here
         jt = REGISTRIES[q.key][kind]
         if parent_id is not None:
             new_id = q.add(kind, params, requested_by="voice", title=jt.title(params), parent_id=parent_id)
@@ -726,12 +790,19 @@ class WorkersVoice:
 
     def _open_answer(self, offer: dict, text: str) -> str | None:
         """The user's answer to "Shall I open it and queue this?" (None: something else; nothing is queued)."""
-        ans = worker_shared.answer(text) if len(text.split()) <= 6 else None
+        strict = offer["q"].key == "smithy"            # a Smithy task: a whole reply only (precept 2)
+        ans = (worker_shared.answer(text, "start") if strict else
+               worker_shared.answer(text) if len(text.split()) <= 6 else None)
         if ans == "no":
             return "Okay, I haven't queued it."
         if ans != "yes":
+            if strict and not offer.get("again") and worker_shared.unclear_answer(text):
+                self.pending_open = {**offer, "again": True}       # asked once more, then it lapses
+                return "I haven't started it. Just say start it if you want it."
             return None
         q = offer["q"]
+        if refused := self._guest_refusal(q):
+            return refused          # a guest arrived, or answered, after the offer: nothing opened or queued
         if not q.running() and not app_open(q.key) and not open_app(q.key):
             return _not_running(q)
         return self._queue_it(q, offer["kind"], offer["params"], offer["provider"], opened=not q.running(),
@@ -1085,6 +1156,8 @@ class WorkersVoice:
         if isinstance(got, str):
             return got
         q, _ = got
+        if refused := self._guest_refusal(q):
+            return refused
         jt = REGISTRIES[q.key]["followup"]
         try:
             params = jt.check({"parent_id": job_id, "question": question.strip()})
@@ -1096,6 +1169,10 @@ class WorkersVoice:
                 self.pending_open = {"q": q, "kind": "followup", "params": params, "provider": None,
                                      "parent_id": job_id}
             return said
+        if q.key == "smithy":                          # asked first, never queued at once (precept 2)
+            self.pending_open = {"q": q, "kind": "followup", "params": params, "provider": None,
+                                 "parent_id": job_id}
+            return _start_offer(q, jt.title(params), params, None)
         new_id = q.add("followup", params, requested_by="voice", title=jt.title(params), parent_id=job_id)
         return f"{_name(q, new_id)} is queued: {jt.title(params)}."
 

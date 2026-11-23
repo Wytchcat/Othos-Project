@@ -107,6 +107,9 @@ def _cloud(argv: list[str]) -> bool:
         else:
             print(smithy_jobs.tidy_text(smithy_jobs.open_work()))
         return True
+    if cmd == "scorecard":                               # the self-checks' numbers across tasks, per project (Nov 23)
+        print(smithy_jobs.scorecard_text())
+        return True
     if cmd == "continue":                                # a stopped or failed build carries on where it was
         if len(argv) < 3 or not argv[2].isdigit():
             raise SystemExit("usage: smithy.py continue TASK_ID [--force]")
