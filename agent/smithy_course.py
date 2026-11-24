@@ -137,9 +137,12 @@ def load(results: Path, job_id: int) -> dict | None:
 
 
 def _test_asserts(text: str) -> dict[str, int]:
+    """Each test's own assertions, not counting a test hidden inside it (it's a test of its own: moving it out is
+    fix (b) of task 79's request, and counted here it read as "now checks less", a false drift; Nov 23)."""
     out = {}
-    for name, fn in _sj()._func_nodes(text).items():
-        out[name] = sum(1 for n in ast.walk(fn) if isinstance(n, ast.Assert) or (
+    sj = _sj()
+    for name, fn in sj._func_nodes(text).items():
+        out[name] = sum(1 for n in ast.walk(sj._without_hidden_tests(fn)) if isinstance(n, ast.Assert) or (
             isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr.startswith("assert")))
     return out
 

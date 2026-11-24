@@ -240,6 +240,83 @@ _RELATIVE_DAY = re.compile(
 )
 
 
+# Notes never hold secrets (save_note): checked in code, not left to the model (the tool's description said so, but
+# only the model read it). A password or PIN given with its value, a card number (passes the card check), a bank
+# account or routing number, a social security number. "My password manager is great" has no value, so it's fine.
+_SECRET_WORDS = re.compile(
+    r"\bpass(?:word|code|phrase)\s*(?:is|was|=|:)\s*\S"
+    r"|\bpin(?:\s+(?:number|code))?\s*(?:is|was|=|:)\s*\d"          # "the pin is in the cushion" is sewing
+    r"|\b(?:account|routing|acct)\s*(?:number|no\.?|#)?\s*(?:is|:)?\s*\d[\d\s-]{4,}"
+    r"|\bsocial\s+security\b[^.]{0,30}\d|\b\d{3}-\d{2}-\d{4}\b", re.I)
+_CARD_DIGITS = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
+
+
+def _passes_card_check(digits: str) -> bool:
+    """The Luhn check every payment card number passes (so a phone number or date rarely looks like one)."""
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch) * (2 if i % 2 else 1)
+        total += d - 9 if d > 9 else d
+    return total % 10 == 0
+
+
+def _secret_in(text: str) -> bool:
+    """True when a note would hold a password, PIN, card, bank or social security number."""
+    t = (text or "").replace("’", "'")
+    if _SECRET_WORDS.search(t):
+        return True
+    return any(_passes_card_check(re.sub(r"\D", "", m.group(0))) for m in _CARD_DIGITS.finditer(t))
+
+
+# Notes saved and found by code from the user's own words (model output fixes plan, fix 2): in the Nov 23 Granite trial
+# the model said "I've saved Jane's birthday" and saved nothing; a model can't be trusted to call the tool.
+# "Remember that my dentist is Tuesday", "Please make a note: ...", "Don't forget the vet is at 4". Not "Remember when
+# we...", "Remember to call Jane" (a reminder: Othos has no timed reminders), "Remember me?", "Remember, it's late".
+_SAVE_ASK = re.compile(
+    r"^\W*(?:(?:hey|ok(?:ay)?|so|and|othos)\W+)*(?P<lead>(?:(?:can|could|would|will)\s+you\s+)?)(?:please\s+)?"
+    r"(?:remember|make\s+a\s+note(?:\s+of)?|take\s+a\s+note|save\s+a\s+note|write\s+(?:this|that|it)\s+down|"
+    r"don'?t\s+(?:let\s+me\s+)?forget)(?:\s+(?:that|this))?(?:\s*:\s*|\s+)"
+    r"(?!(?:when|how|what|where|who|why|if|whether|to|me|it|him|her|them|us|this|that)\b)(?P<note>\w.{2,}?)\W*$",
+    re.I)
+# "What did I tell you about Jane?", "Did I mention how I take my tea?", "When is my dentist appointment?".
+# Not "Did I tell you I got a kitten?" (news, not a question about a note), "When is Easter?".
+_FIND_ASK = re.compile(
+    r"\bwhat\s+did\s+i\s+(?:tell|say\s+to|mention\s+to)\s+you\s+about\s+(?P<q1>.+)"
+    r"|\bdid\s+i\s+(?:tell\s+you|mention|say)\s+(?P<q2>(?:how|when|what|where|which)\b.+)"
+    r"|\bwhen(?:'s|\s+is|\s+was)\s+(?P<q3>(?:my|our)\s+.+)", re.I)
+
+
+def _save_ask(text: str) -> str | None:
+    """The note to save when the user's own words ask for one, else None."""
+    t = (text or "").replace("’", "'").strip()
+    m = _SAVE_ASK.match(t)
+    if not m or re.match(r"^\W*(?:\w+\W+){0,3}?remember\s*,", t, re.I):
+        return None                      # "Remember, it's late": a figure of speech
+    if t.endswith("?") and not m.group("lead"):
+        return None                      # "Remember this song?": asked, not told
+    return m.group("note").strip()
+
+
+def _find_ask(text: str) -> str | None:
+    """What to look for in the notes when the user asks what they told Othos, else None."""
+    m = _FIND_ASK.search((text or "").replace("’", "'"))
+    if not m:
+        return None
+    q = next(g for g in m.groups() if g)
+    return re.sub(r"^(?:my|our)\s+", "", q.strip(" ?.!"), flags=re.I) or None
+
+
+def _to_you(text: str) -> str:
+    """The user's words said back to them, mid-sentence: "My dentist is Tuesday" -> "your dentist is Tuesday"."""
+    swaps = [(r"\bI am\b", "you are"), (r"\bI'm\b", "you're"), (r"\bI've\b", "you've"), (r"\bI'll\b", "you'll"),
+             (r"\bI'd\b", "you'd"), (r"\bI\b", "you"), (r"\bmy\b", "your"), (r"\bmine\b", "yours"),
+             (r"\bme\b", "you"), (r"\bmyself\b", "yourself"), (r"\bwe\b", "you"), (r"\bour\b", "your")]
+    t = text.replace("’", "'")
+    for a, b in swaps:
+        t = re.sub(a, b, t, flags=re.I)
+    return t
+
+
 def _resolve_dates(text: str, base: datetime) -> str:
     """Pin relative days to real dates, relative to when the note was saved:
     'appointment tomorrow morning' -> 'appointment tomorrow (Sunday, November 8) morning'.
@@ -2503,6 +2580,91 @@ class _ClaimFilter:
         return self._clean(out) if out else ""
 
 
+class _SavedClaimFilter(_ClaimFilter):
+    """A reply to the user's own words (no tool has run: a save would come back as a tool result, and notes asked for
+    in so many words are saved by code first) that says it saved or will remember something: that sentence becomes the
+    truth, once; a second such sentence is dropped (model output fixes plan, fix 3: Granite said "I've saved Jane's
+    birthday as March 4th" and "Got it, I'll keep that in mind" with nothing saved). Not "I'll keep you company",
+    "Keep that in mind when you shop" (advice), "I remember you said that"."""
+
+    _RX = re.compile(
+        r"\bi(?:'ve| have) (?:saved|noted|made a note of|written (?:that |it |this )?down|stored|added (?:that|it|this) "
+        r"to (?:my|your) notes)\b|"
+        r"\bi(?:'ll| will) (?:remember|keep (?:that|this|it) in mind|make a note|note (?:that|it|this)(?: down)?|"
+        r"save (?:that|this|it)|not forget|write (?:that|this|it) down)\b|"
+        r"\b(?:that's|that is|it's|it is) (?:saved|noted|in my notes)\b|"
+        r"^\W*noted\W*$|\bi've got (?:that|it) (?:saved|noted|down)\b", re.I)
+    TRUTH = "I haven't saved that as a note; say remember and what, and I'll save it."
+
+    def __init__(self):
+        super().__init__()
+        self.replaced = False
+
+    def _clean(self, s: str) -> str:
+        out = []
+        for sentence in re.split(r"(?<=[.!?])(\s+)", s):
+            if sentence.strip() and self._RX.search(sentence.strip()):
+                if not self.replaced:
+                    self.replaced = True
+                    lead = re.match(r"\s*", sentence).group(0)
+                    out.append(lead + self.TRUTH)
+                continue
+            out.append(sentence)
+        return "".join(out)
+
+
+_OFFER_ONLY = re.compile(
+    r"^\W*(?:(?:or|and|so|also|plus|alternatively)\W+)?(?:\(?\s*)?"
+    r"(?:would you like me to|would you like (?:another|more|some more|a few more)|do you want me to|want me to|"
+    r"shall i|should i|i can (?:also )?(?:help|suggest|tell|share|give|look|recommend|find)|let me know if|"
+    r"if you(?:'d)? like,? i can|feel free to (?:ask|let me know))\b", re.I)
+
+
+def _ends_with_offer(text: str) -> bool:
+    """The reply's last sentence only offers more ("Would you like me to ...?", "Let me know if ...")."""
+    parts = [p for p in re.split(r"(?<=[.!?])\s+", (text or "").strip()) if p.strip()]
+    return bool(parts) and bool(_OFFER_ONLY.match(parts[-1]))
+
+
+class _OfferFilter(_ClaimFilter):
+    """A model reply's closing offer ("Would you like me to suggest a few more?") is dropped when Othos's previous reply
+    also ended with one, so not every reply ends by offering more (model output fixes plan, fix 7: Granite did it
+    almost every turn). Only a last sentence, only when something else was said; a real question about the user ("How
+    did it go?", "Do you want to talk about it?") is never an offer. Code's own offers don't come through here."""
+
+    def __init__(self, offered_last_time: bool):
+        super().__init__()
+        self._drop = offered_last_time
+        self._held = ""
+        self._said = False
+
+    def _clean(self, s: str) -> str:
+        out = []
+        for part in re.split(r"(?<=[.!?])(\s+)", s):
+            if not part.strip():                 # spaces after a held offer go with it
+                if self._held:
+                    self._held += part
+                else:
+                    out.append(part)
+                continue
+            if self._held:                       # something follows the offer: it wasn't the last sentence
+                out.append(self._held)
+                self._held = ""
+            if self._drop and _OFFER_ONLY.match(part):
+                self._held = part
+            else:
+                out.append(part)
+                self._said = True
+        return "".join(out)
+
+    def flush(self) -> str:
+        rest = super().flush()
+        held, self._held = self._held, ""
+        if held and not self._said:
+            rest += held                         # the offer was all there was: say it
+        return rest
+
+
 class _ToolNameFilter(_ClaimFilter):
     """A tool's name said as a word anywhere in a reply: "Would you like me to web_search for that?" -> "...to search
     for that?" (Nov 21, 01:47 call: the answer was "web underscore search that"). One sentence at a time, every reply;
@@ -2591,6 +2753,77 @@ def _say_as(text: str) -> str:
     for rx, said in _PRONOUNCE:
         text = rx.sub(said, text)
     return text
+
+
+class _SpeechTidy:
+    """What the voice reads is speech only (model output fixes plan, fix 4: Granite wrote "*(And if you're having a
+    rough day...)*", which a voice reads as "asterisk"). Stars, underscores, backticks, heading hashes and list bullets
+    go; an aside in brackets of five words or more goes. Kept: "C#", "F#", "#1", a phone number "(555) 867-5309",
+    "(29,032 feet)", a smiley ":)". Works on a stream: a bracket is held until it closes (or the reply ends)."""
+
+    _ASIDE_WORDS = 5
+
+    def __init__(self):
+        self._prev = "\n"        # the last character passed on (a line start counts as after "\n")
+        self._paren = ""         # an open bracket being held
+        self._pend = ""          # the last character of a piece, held until the next one shows what follows it
+
+    def feed(self, text: str) -> str:
+        text = self._pend + text
+        self._pend = text[-1:]
+        return self._feed(text[:-1], self._pend)
+
+    def _char_ok(self, ch: str, nxt: str) -> bool:
+        if ch in "*`_":
+            return False
+        if ch == "#":
+            return self._prev.isalpha() or nxt.isdigit()        # "C#", "#1"; not "## Heading"
+        return True
+
+    def _feed(self, text: str, after: str) -> str:
+        out = []
+        for i, ch in enumerate(text):
+            nxt = text[i + 1] if i + 1 < len(text) else after
+            if self._paren:
+                self._paren += ch
+                if ch == ")":
+                    inner = self._paren[1:-1]
+                    if len(re.findall(r"[A-Za-z']+", inner)) < self._ASIDE_WORDS:
+                        out.append(self._clean_bit(self._paren))
+                    self._paren = ""
+                continue
+            if ch == "(" and self._prev not in ":;=":            # ":(" is a face, not a bracket
+                self._paren = "("
+                continue
+            if ch in "-•" and self._prev == "\n" and nxt == " ":
+                continue                                        # a list bullet at a line's start
+            if ch == " " and self._prev == "\n":
+                continue
+            if self._char_ok(ch, nxt):
+                out.append(ch)
+                self._prev = ch
+        return "".join(out)
+
+    def _clean_bit(self, s: str) -> str:
+        return "".join(c for c in s if c not in "*`_")
+
+    def flush(self) -> str:
+        last, self._pend = self._pend, ""
+        said = self._feed(last, "")
+        held, self._paren = self._paren, ""
+        if held and len(re.findall(r"[A-Za-z']+", held)) < self._ASIDE_WORDS:
+            return said + self._clean_bit(held)                  # ":(" or a bracket never closed: said if short
+        return said
+
+
+async def _tidied(text):
+    """The voice's text stream through _SpeechTidy."""
+    tidy = _SpeechTidy()
+    async for chunk in text:
+        if out := tidy.feed(chunk):
+            yield out
+    if out := tidy.flush():
+        yield out
 
 
 async def _respelled(text):
@@ -3331,6 +3564,8 @@ class Assistant(Agent):
             if why == "not asked":
                 # Decision 2: answered from what Othos knows, then offered by code ("Want me to look that up?")
                 self._gated_q = _searchable(self._user_text, chat_ctx) or ""
+        if self._guest:
+            allowed = allowed - {"save_note", "search_notes"}   # the owner's notes; the tools refuse too
         self._allowed = allowed
         by_name = llm.ToolContext(tools).function_tools
         picked = [t for name, t in by_name.items() if name in allowed]
@@ -3340,7 +3575,9 @@ class Assistant(Agent):
     async def tts_node(self, text, model_settings):
         """The voice, with pronunciations.json / personal.json respellings ("VRAM" -> "vee ram")."""
         # never-say names (held.py) swapped out first, whatever wrote the text: model, code, or session.say
-        async for frame in Agent.default.tts_node(self, _respelled(holdon.scrub(text, self._held)), model_settings):
+        # then formatting and bracketed asides taken out, so only speech is read (_SpeechTidy)
+        async for frame in Agent.default.tts_node(self, _respelled(_tidied(holdon.scrub(text, self._held))),
+                                                  model_settings):
             yield frame
 
     async def transcription_node(self, text, model_settings):
@@ -3687,6 +3924,47 @@ class Assistant(Agent):
             else:
                 yield f"Gaming mode on. {mode.game or 'This game'} doesn't need the graphics card freed, so I'm keeping my normal model."
             return
+        if isinstance(last, llm.ChatMessage) and last.role == "user":
+            # notes and the camera done by code when the user's own words ask, never left to the model to call the
+            # tool (model output fixes plan, fix 2: Granite said "I've saved Jane's birthday" and saved nothing)
+            if ((note := _save_ask(self._user_text)) is not None and not holdon.catch(self._user_text, self._held)
+                    and not humor.catch(self._user_text)):
+                # ("Remember that I use they/them" is held.py's and "Remember I hate puns" humor.py's, further down)
+                said = await self.save_note(None, note)
+                log.info("note asked for by voice: %s", "saved" if said.startswith("Saved.") else "refused")
+                if said.startswith("Saved."):
+                    yield f"Saved: {_to_you(note).rstrip('.!')}."
+                elif "only for the owner" in said:
+                    yield "Notes are only for the owner, so I didn't save that."
+                else:
+                    yield "That looks like a password or a number I never keep in notes, so I didn't save it."
+                return
+            if (wanted := _find_ask(self._user_text)) is not None:
+                found = await self.search_notes(None, wanted)
+                self._verbatim = False       # spoken here, not as a tool's output
+                lines = [ln for ln in found.splitlines() if ln.startswith("[")]
+                log.info("notes asked about by voice: %d found", len(lines))
+                if "only for the owner" in found:
+                    yield "Notes are only for the owner, so I can't check them right now."
+                elif found.startswith("I don't have a note that says that exactly"):
+                    yield found              # the closest note, already worded for the user
+                elif lines and not found.startswith("No note uses"):
+                    when, _, text = lines[0][1:].partition("] ")
+                    reply = f"Here's your note, {when}: {_to_you(text).strip().rstrip('.')}."
+                    if len(lines) > 1:
+                        when2, _, text2 = lines[1][1:].partition("] ")
+                        reply += f" And another, {when2}: {_to_you(text2).strip().rstrip('.')}."
+                    yield reply
+                else:
+                    yield "I don't have a note about that."
+                return
+            if self._allowed == {"look"}:
+                # the camera is on and the user asked Othos to look: code looks (the only tool offered this turn)
+                said = await self.look(None, self._user_text)
+                self._verbatim = False
+                yield ("The camera's off. Turn it on with the camera button, then ask me again."
+                       if said.startswith("The camera is off") else said)
+                return
         if (isinstance(last, llm.ChatMessage) and last.role == "user"
                 and (about := about_othos.kind(self._user_text))):
             # questions about Othos itself, answered from its own settings by code (Nov 23 call: "what model are you
@@ -4026,6 +4304,10 @@ class Assistant(Agent):
 
         # a reply to the user's own words, not to a search result: "I found that..." can't be true (no search has run)
         claimf = _ClaimFilter() if isinstance(last, llm.ChatMessage) and last.role == "user" else None
+        # ...and "I've saved that" / "I'll remember" can't be true either (no save has run): said as it is
+        savef = _SavedClaimFilter() if claimf else None
+        # a closing "Would you like me to...?" left out when the last reply ended with one too (fix 7)
+        offerf = _OfferFilter(_ends_with_offer(asked)) if claimf else None
 
         toolf = _ToolNameFilter()    # "web_search" is never said out loud (Nov 21, 01:47 call)
         said: list[str] = []         # what was spoken this turn (did the model already offer to look it up?)
@@ -4035,8 +4317,10 @@ class Assistant(Agent):
                 text = _fix_greeting(text)
             text = namef.feed(text) if namef else text
             text = claimf.feed(text) if claimf and text else text
+            text = savef.feed(text) if savef and text else text
             text = toolf.feed(text) if text else text
             text = timef.feed(text) if timef and text else text
+            text = offerf.feed(text) if offerf and text else text
             said.append(text or "")
             return text
 
@@ -4044,9 +4328,13 @@ class Assistant(Agent):
             rest = namef.flush() if namef else ""
             if claimf:
                 rest = (claimf.feed(rest) if rest else "") + claimf.flush()
+            if savef:
+                rest = (savef.feed(rest) if rest else "") + savef.flush()
             rest = (toolf.feed(rest) if rest else "") + toolf.flush()
             rest = timef.feed(rest) if timef and rest else rest
             rest += timef.flush() if timef else ""
+            if offerf:
+                rest = (offerf.feed(rest) if rest else "") + offerf.flush()
             said.append(rest)
             return rest
 
@@ -5137,6 +5425,14 @@ class Assistant(Agent):
             text: The note, in the user's words.
             tags: Optional keywords.
         """
+        if self._guest:
+            # notes are the owner's (guest mode: an extra layer, not proof of who is speaking)
+            log.info("note not saved: guest mode is on")
+            return "Not saved: notes are only for the owner. Say so briefly."
+        if _secret_in(text) or _secret_in(tags):
+            log.info("note not saved: it looked like a secret")     # never the words
+            return ("Not saved: it looked like a password, PIN, card, bank or social security number, and those are "
+                    "never kept in notes. Say so briefly, without repeating it.")
         now = datetime.now()
         text = _resolve_dates(text.strip(), now)
         path = NOTES_DIR / f"{now:%Y-%m-%d-%H%M%S}-{_slug(text)}.md"
@@ -5162,6 +5458,10 @@ class Assistant(Agent):
             query: A few keywords.
             limit: Max notes, default 5.
         """
+        if self._guest:
+            # the owner's notes are never read out with a guest in the room
+            log.info("notes not searched: guest mode is on")
+            return "Not searched: notes are only for the owner. Say so briefly."
         limit = max(1, min(int(limit or 5), 8))
         if re.search(r"\b(?:saved?|search(?:ed|es)?|looked up)\b", self._user_text or "", re.I) and library.available():
             # "What did I save about broadforks?": searches saved for later (Decision 2) are library pages

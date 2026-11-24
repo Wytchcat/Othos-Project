@@ -737,11 +737,16 @@ class ProvidersForm : Form
         {
             // what it gives away (live figure when known), a link to its own limits page
             string live = S(p, "free_live"), free = S(p, "free"), src = S(p, "free_source");
-            string text = B(p, "paid_only") ? "Paid only" + (live != "" ? ": " + live : "")
+            string bills = S(p, "bills"), paid = S(p, "paid_text");   // it bills: price and today's spend (Nov 23)
+            bool unpriced = bills != "" && paid.StartsWith("no price");
+            string text = bills != "" ? "Paid: " + paid + (live != "" && !unpriced ? "; " + live : "")
+                        : B(p, "paid_only") ? "Paid only" + (live != "" ? ": " + live : "")
                         : "Free: " + (live != "" ? live : free + (S(p, "free_checked") != "" ? " (checked " + Checked(S(p, "free_checked")) + ")" : ""))
                           + (B(p, "free_stale") ? ", worth re-checking" : "");
             var fl = new LinkLabel(); fl.Text = text; fl.SetBounds(6, line, 540, 20); fl.AutoEllipsis = true;
-            fl.LinkColor = fl.ActiveLinkColor = fl.VisitedLinkColor = B(p, "free_stale") ? Gold : B(p, "paid_only") ? Dim : Ok;
+            fl.LinkColor = fl.ActiveLinkColor = fl.VisitedLinkColor = unpriced || B(p, "free_stale") ? Gold
+                         : bills != "" ? Ink : B(p, "paid_only") ? Dim : Ok;
+            if (bills != "") new ToolTip().SetToolTip(fl, "Paid because " + bills + ".");
             fl.LinkBehavior = LinkBehavior.HoverUnderline;
             if (src != "") fl.Click += (s, e) => { try { Process.Start(src); } catch { } };
             body.Controls.Add(fl);

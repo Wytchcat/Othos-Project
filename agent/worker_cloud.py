@@ -459,6 +459,9 @@ def command(argv: list[str], config_path: Path) -> bool:
                          "free": fi.get("free", ""), "free_live": fi.get("live", ""), "free_checked": fi.get("checked", ""),
                          "free_source": fi.get("source", ""), "free_stale": fi.get("stale", False),
                          "paid_only": not p.local and fi["score"] <= 0,
+                         # a provider that bills, worked out as the switch order does (Nov 23: Cerebras's 1st key
+                         # went pay-as-you-go and the window still said "Free: 720,000,000 tokens a day")
+                         **paid_row(cc, p.name, model_for(cc, p)),
                          "key_bad": bool(k) and (_live().get(p.name) or {}).get("key_ok") is False,
                          "key_expires": key_expiry(p.name)[0] if k else "", "key_expires_soon": key_expiry(p.name)[1] if k else False})
         print(json.dumps({"providers": rows, "max_tokens_per_day": cc.get("max_tokens_per_day", 1000000),
@@ -630,7 +633,7 @@ def pick(cfg: dict, raw_params: dict, task_type: str, local=None):
         if not key:
             raise ValueError(f"no key for {p.spoken}: save one in Providers…, or put {p.key_env} in .env")
     if not raw_params.get("cap_later"):                # (a switch link kept for after midnight: checked on each call)
-        _check_budget(cc, name, 0, whole_task=False)  # the task's own limit is checked on each call, once it's set
+        _check_budget(cc, name, 0, whole_task=False, model=model)  # the task's own limit: on each call, once set
     backend = (AnthropicCloud if p.kind == "anthropic" else OpenAICompatible)(p, key, _base_url(p, cc), cc)
     return backend, model
 
@@ -664,6 +667,30 @@ def _provider_used(u: dict, name: str, now: float | None = None) -> int:
     if mine.get("day", time.strftime("%Y-%m-%d", time.localtime(t))) != _provider_day(name, t):
         return 0
     return int(mine.get("in", 0)) + int(mine.get("out", 0))
+
+
+def _provider_usd(u: dict, name: str, now: float | None = None) -> float:
+    """Dollars a provider has cost on its own day (0 once its day has turned)."""
+    mine = (u.get("providers") or {}).get(name) or {}
+    t = time.time() if now is None else now
+    if mine.get("day", time.strftime("%Y-%m-%d", time.localtime(t))) != _provider_day(name, t):
+        return 0.0
+    return float(mine.get("usd", 0.0))
+
+
+def paid_row(cc: dict, name: str, model: str = "") -> dict:
+    """For the Providers window: {"bills": why it bills ('' = free), "paid_text": its price and today's spend, or
+    that it isn't used without a price}."""
+    p = PROVIDERS.get(name)
+    why = "" if p is None or p.local else paid_why(cc, name, model)
+    if not why:
+        return {"bills": "", "paid_text": ""}
+    price = (cc.get("prices") or {}).get(name)
+    if not price:
+        return {"bills": why, "paid_text": "no price set, so it isn't used until one is (its cost couldn't be counted)"}
+    spent = _provider_usd(_today(_usage()), name)
+    return {"bills": why, "paid_text": f"${float(price[0]):g} in / ${float(price[1]):g} out per million tokens, "
+                                       f"${spent:.2f} spent today"}
 
 
 def _to_day_end(name: str) -> float:
@@ -846,7 +873,52 @@ def paced(name: str, tokens: int) -> None:
     _SENT.setdefault(name, []).append((time.time(), tokens))
 
 
-def _check_budget(cc: dict, name: str, task_tokens: int, whole_task: bool = True) -> None:
+class Unpriced(ValueError):
+    """A provider that bills has no price set, so today's dollar limit couldn't count it: it isn't sent anything."""
+
+
+PAID_OVER_FREE = 10        # a provider reporting more than this many times its free tier's daily tokens bills
+
+
+def paid_why(cc: dict, name: str, model: str = "") -> str:
+    """Why this provider bills for what it's sent ('' = free, as far as can be told). Worked out for every worker's
+    settings, so a key that went to pay-as-you-go is caught everywhere (Nov 23: Cerebras's 1st key did, and the
+    dollar limit counted it as $0): marked paid in the settings; a kind with no free tier (Hugging Face, Puter); its
+    own reported daily tokens far over its free tier; an OpenRouter model that isn't a ":free" one."""
+    p = PROVIDERS.get(name)
+    if p is not None and p.local:
+        return ""
+    if name in [str(x).lower() for x in cc.get("paid", [])]:
+        return "it's marked paid in the settings"
+    base = p.base if p is not None else ""
+    tier = FREE_TIERS.get(name) or FREE_TIERS.get(base)
+    if tier is not None and tier.get("score", 0) <= 0:
+        return "it has no free tier"
+    tday = _int(((_live().get(name) or {}).get("headers") or {}).get("x-ratelimit-limit-tokens-day"))
+    if tier is not None and tday > PAID_OVER_FREE * tier["score"]:
+        return f"it reports {tday:,} tokens a day, far over its free tier, so it's on a paid plan"
+    if (base or name) == "openrouter" and model and not model.endswith(":free"):
+        return f"its model {model} isn't one of OpenRouter's free (\":free\") models"
+    return ""
+
+
+def unpriced(cc: dict, name: str, model: str = "") -> str:
+    """Why a paid provider can't be used ('' = it can): it bills and has no price in "prices", so the dollar limit
+    (max_usd_per_day) would count it as $0. A price of [0, 0] says it costs nothing."""
+    if name in (cc.get("prices") or {}):
+        return ""
+    why = paid_why(cc, name, model)
+    who = PROVIDERS[name].spoken if name in PROVIDERS else name
+    return (f"{who} bills ({why}), and no price is set for it, so the daily dollar limit couldn't count it; set its "
+            f"price (dollars per million tokens in and out) to use it") if why else ""
+
+
+def _check_budget(cc: dict, name: str, task_tokens: int, whole_task: bool = True, model: str = "",
+                  check_price: bool = True) -> None:
+    # fail closed on money (Nov 23): checked when a task's providers are set up (pick), so an unpriced paid one is
+    # left out of the switch order; not on every streamed chunk of a reply (check_price=False there)
+    if check_price and (why := unpriced(cc, name, model)):
+        raise Unpriced(why)
     u = _today(_usage())
     used = _provider_used(u, name)                                  # this provider's tokens on its own day
     usd = sum(v.get("usd", 0.0) for v in u["providers"].values())  # dollars: all providers together
@@ -1411,7 +1483,7 @@ class _Base:
 
     def _tick(self, should_stop, chars: int, tin: int) -> None:
         should_stop(chars)
-        _check_budget(self.cc, self.p.name, tin + chars // 4)
+        _check_budget(self.cc, self.p.name, tin + chars // 4, check_price=False)
 
 
 _NO_SCHEMA: set[str] = set()                           # providers that refused an answer shape (this run)
