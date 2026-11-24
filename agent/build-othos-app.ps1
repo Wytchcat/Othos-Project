@@ -18,7 +18,7 @@ try {
 
 # The owner's private build also has "Install on another PC..." (app\InstallKit.cs, make-private-kit.ps1): it is compiled
 # in only when InstallKit.cs is here, and that file is left out of the public copy.
-$src = @("$A\app\Othos.cs", "$A\app\WindowFit.cs"); $defs = @()
+$src = @("$A\app\Othos.cs", "$A\app\WindowFit.cs", "$A\app\OwnerPin.cs"); $defs = @()   # OwnerPin.cs: the owner PIN box
 if (Test-Path "$A\app\InstallKit.cs") { $src += "$A\app\InstallKit.cs"; $defs += "/define:PRIVATEKIT" }
 & $csc /nologo /target:winexe /optimize+ "/win32icon:$ico" "/out:$A\app\Othos.exe" @defs `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll @src

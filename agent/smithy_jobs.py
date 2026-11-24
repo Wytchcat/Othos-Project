@@ -3290,7 +3290,10 @@ def _json_proofs(reply: str) -> dict[str, tuple[str, str, str, str]]:
         state = str(c.get("state", "")).upper()
         if not m or state not in ("DONE", "MISSING"):
             continue
-        quote = str(c.get("quote") or "")
+        # a quote sent wrapped in backticks, as the line form asks for: the backticks aren't part of the line (Nov 23,
+        # task 79: "`self.assertEqual(len(final_entries), 0, ...)`" wasn't found, though the line is in the file)
+        quote = str(c.get("quote") or "").strip()
+        quote = re.sub(r"^`+([^`].*?)`+$", r"\1", quote, flags=re.S)
         f = _PROOF_FILE.search(str(c.get("file") or ""))
         note = re.sub(r"[`*]+", "", str(c.get("note") or quote))[:200]
         got.setdefault(m.group(1) + (m.group(2) or "").lower(),
@@ -3414,7 +3417,9 @@ def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], ite
         for n in part:
             if want != "checks":
                 lines.append(f"{n}: DONE - file: `the exact line from that file that does it`   (or {n}: MISSING - "
-                             "the file and what's missing)")
+                             "the file and what's missing)" + (f"   (one line for item {n} as a whole, starting \"{n}:\"; "
+                                                               "its lettered points are asked separately)"
+                                                               if want == "change" else ""))
             if want != "change":
                 lines += [f"{n}{k}: DONE - test file: `the exact line, inside a test_ function, that checks ({k})`"
                           for k in subs[n]]
@@ -3472,6 +3477,21 @@ def _checklist(ctx, p: dict, desc: str, plan: dict, written: dict[str, str], ite
                             8000 if not reply.strip() else 4000)   # an empty reply: it thought too long (task 42)
             got = _parse_proofs(more)
             reply += "\n\n--- asked again ---\n\n" + more
+        lost = [str(n) for n in part if str(n) not in got] if want == "change" else []
+        if lost:
+            # the change itself, split off, answered point by point ("d: DONE", "e: DONE") with no line for the item
+            # as a whole, so it read "not answered" (Nov 23, task 79's item 2): asked once more, for just that line
+            log.info("checklist: no line for item %s as a whole; asking again for it", ", ".join(lost))
+            more = ctx.chat(msgs + [{"role": "assistant", "content": reply},
+                                    {"role": "user", "content": "Reply with exactly one line for each of these "
+                                     "items as a whole, starting with its number and nothing else first: "
+                                     + "; ".join(f"\"{k}: DONE - file: `the exact line`\" or \"{k}: MISSING - what's "
+                                                 "missing\"" for k in lost) + ". Not its lettered points: those are "
+                                     "asked separately."}], 4000)
+            for k, v in _parse_proofs(more).items():
+                if k in lost:
+                    got[k] = v
+            reply += "\n\n--- asked again for the item as a whole ---\n\n" + more
         return got, reply
 
     try:
@@ -3896,13 +3916,30 @@ CONFLICTS_SCHEMA = {"type": "object", "additionalProperties": False,
                     "properties": {"conflicts": {"type": "array", "items": {"type": "string"}}}, "required": ["conflicts"]}
 
 
+_JSON_END = re.compile(r'"\s*\]\s*\}|<!\[|\]\s*\}\s*\]\s*\}')
+
+
+def real_conflicts(items: list, request: str) -> list[str]:
+    """The conflicts that read as conflicts in this request: each cut where a broken JSON reply closes, then kept only
+    when at least half of its longer words are the request's own (Nov 23, task 79: the model's own working-out,
+    "Let's output correct JSON ... <![assistant_output]>", was shown as five "conflicts")."""
+    words = {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", request)}
+    out = []
+    for c in items:
+        text = " ".join(_JSON_END.split(str(c))[0].split()).strip(" ,;")
+        mine = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", text)]
+        if len(text) >= 25 and len(mine) >= 4 and sum(w in words for w in mine) * 2 >= len(mine):
+            out.append(text[:300])
+    return out[:6]
+
+
 def request_conflicts(ctx, job_id: int, request: str) -> list[str]:
     """Things in a request that can't both be true, found once per task, before tests are written from it (Nov 20,
     task 67: tests lock in one side of a contradiction, and every fix round fights the other). A plan already lists
     these; a follow-up has no plan, so it's asked here. [] when there are none or no model can say."""
     saved = SMITHY.results_dir / f"{job_id:05d}-conflicts.json"
     try:
-        return list(json.loads(saved.read_text(encoding="utf-8")))
+        return real_conflicts(list(json.loads(saved.read_text(encoding="utf-8"))), request)
     except (OSError, ValueError):
         pass
     msgs = [{"role": "system", "content": RULES + " You check a request for a program before it is built."},
@@ -3918,7 +3955,7 @@ def request_conflicts(ctx, job_id: int, request: str) -> list[str]:
         raise
     except Exception:
         return []
-    found = [" ".join(str(c).split())[:300] for c in data.get("conflicts") or [] if str(c).strip()][:6]
+    found = real_conflicts([c for c in data.get("conflicts") or [] if str(c).strip()], request)
     try:
         saved.write_text(json.dumps(found), encoding="utf-8")
     except OSError:

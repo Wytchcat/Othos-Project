@@ -233,11 +233,7 @@ class MainForm : Form
         bool speedDue = SpeedTestDue();
         int extra = speedDue ? 26 : 0;   // room for the reminder row
         btnY += extra;
-#if PRIVATEKIT
-        int linkRow = 30;   // room under the buttons for "Install on another PC..." (the owner's private build only)
-#else
-        int linkRow = 0;
-#endif
+        int linkRow = 30;   // room under the buttons: "Set owner PIN..." (and "Install on another PC..." in the private build)
         ClientSize = new Size(448, 256 + extra + linkRow);
         WindowFit.Apply(this, new Size(448, 256 + extra + linkRow));   // sizable; the contents below are anchored
         BackColor = Bg;
@@ -308,6 +304,18 @@ class MainForm : Form
         var stop = MakeButton("Stop " + OthosApp.Name, 298);
         stop.Click += (s, e) => Close();
         buttons = new[] { open, game, stop };
+
+        // the owner PIN (ownerpin.py, OwnerPin.cs): set or change it here; the PIN box pops up when Othos asks for it
+        OwnerPin.AgentDir = OthosApp.AgentDir;
+        var pinLink = new LinkLabel();
+        pinLink.Text = "Set owner PIN...";
+        pinLink.LinkColor = Gold;
+        pinLink.ActiveLinkColor = Green;
+        pinLink.TextAlign = ContentAlignment.MiddleRight;
+        pinLink.SetBounds(298, btnY + 44, 130, 22);
+        pinLink.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+        pinLink.LinkClicked += (s, e) => OwnerPin.ShowSet(this);
+        Controls.Add(pinLink);
 
 #if PRIVATEKIT
         // the private install for another PC of the owner's (make-private-kit.ps1; InstallKit.cs). Compiled in only when
@@ -1070,6 +1078,7 @@ class MainForm : Form
         }
         string n = OthosApp.Name;
         Text = stopping ? n + ": stopping\u2026" : all ? n + ": running" : (starting ? n + ": starting\u2026" : n + ": part not running");
+        if (!stopping) OwnerPin.Poll(this);   // a request for the owner PIN: the PIN box (only when a PIN is set)
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
