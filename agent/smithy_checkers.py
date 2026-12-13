@@ -1,13 +1,13 @@
-"""The Smithy's language checkers (Nov 16, phase 1 of the checkers plan): tools that read a build's files and
-report exact errors, so "checks clean" means the tools agree, not only a model (task 56: a model ticked changes
-DONE that weren't in the files).
+"""The Smithy's language checkers (phase 1 of the checkers plan): tools that read a build's files and report exact
+errors, so "checks clean" means the tools agree, not only a model (task 56).
 
 Each checker reads the code and never runs it: ruff and pyright (Python), PSScriptAnalyzer (PowerShell), tsc
-(TypeScript) and javac (Java; its .class files go to a temporary folder that's deleted). One that isn't installed
+(TypeScript), `node --check` (JavaScript; it parses the file and runs none of it) and javac (Java;
+its .class files go to a temporary folder that's deleted). One that isn't installed
 is skipped and said as "not checked". Problems use the build check's shape, "<file> line <n>: <message>", so the
 fix rounds send each to its own file. A few per file at most, since a fix round can only take so many.
 
-Installed for the user's user only (Nov 16): ruff in .venv; pyright and TypeScript with npm (%APPDATA%\\npm);
+Installed for the user's account only: ruff in .venv; pyright and TypeScript with npm (%APPDATA%\\npm);
 PSScriptAnalyzer from the PowerShell Gallery; the Temurin JDK unpacked in %LOCALAPPDATA%\\Programs\\Temurin.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ import worker_shared
 
 log = logging.getLogger("worker")
 _NO_WINDOW = 0x08000000                                  # CREATE_NO_WINDOW
-PER_FILE = 8                                             # problems kept per file and checker
+PER_FILE = 8                                             # problems of one kind in one file shown to a model
 TIMEOUT = 180
 
 
@@ -55,7 +55,7 @@ def _javac() -> str | None:
 
 
 def _run(cmd: list[str], cwd: Path, **k) -> subprocess.CompletedProcess | None:
-    # a checker (ruff, pyright, ...) waits while a call is on (calls come first, Nov 21)
+    # a checker (ruff, pyright, ...) waits while a call is on (calls come first)
     worker_shared.wait_while_call(f"the {Path(cmd[0]).stem} check", note=log.info)
     try:
         return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -73,26 +73,43 @@ def _rel(folder: Path, path: str, rels: list[str]) -> str:
     return next((x for x in rels if x.replace("\\", "/") == r), r)
 
 
-def _cap(found: list[tuple[str, int, str]]) -> list[str]:
-    out, per = [], {}
-    for rel, line, msg in found:
-        per[rel] = per.get(rel, 0) + 1
-        if per[rel] <= PER_FILE:
-            out.append(f"{rel} line {line}: {msg}")
+def _listed(found: list[tuple[str, int, str]]) -> list[str]:
+    """Every problem, none cut off: the guards count them and read their lines (task 81)."""
+    return [f"{rel} line {line}: {msg}" for rel, line, msg in found]
+
+
+_KIND = re.compile(r"^(.+?) line (\d+): (pyright(?=:)|[A-Z]{1,4}\d{3,5}\b|PS\w+(?=:))")
+
+
+def shown(problems: list[str], per: int = PER_FILE) -> list[str]:
+    """The problems as put in a request to a model: at most `per` of one checker's kind in one file, then one line saying
+    where the rest are. Other problems are all shown."""
+    out, seen, rest = [], {}, {}
+    for x in problems:
+        m = _KIND.match(x)
+        key = (m.group(1), re.sub(r"\d+$", "", m.group(3))) if m else None
+        if key:
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > per:
+                rest.setdefault(key, []).append(int(m.group(2)))
+                continue
+        out.append(x)
+    for (rel, kind), lines in rest.items():
+        out.append(f"{rel}: {len(lines)} more of the same kind ({kind}), line{'s' if len(lines) != 1 else ''} "
+                   + ", ".join(map(str, lines[:12])) + (", ..." if len(lines) > 12 else "") + ": fix those too")
     return out
 
 
 # ---------------------------------------------------------------- Python
 def ruff_errors(folder: Path, rels: list[str]) -> list[str] | None:
     """ruff's serious checks only: syntax, undefined names, `return` outside a function and the like (E9, F63,
-    F7, F82), and a name defined again before it's used (F811: Nov 16, task 56's test file held a pasted copy of
-    academy_readme.py's functions, overwritten by the import below them; it also catches two tests with one name,
-    where only the second runs), and an unused import or variable (F401, F841: the user's benchmarks, Nov 17: no dead
-    code), not style."""
+    F7, F82), and a name defined again before it's used (F811: a pasted copy overwritten by an import, or two tests
+    with one name, where only the second runs; task 56), and an unused import or variable (F401, F841: no dead code),
+    not style."""
     exe = _tool("ruff", Path(sys.executable).parent / "ruff.exe")
     if not exe:
         return None
-    # --ignore-noqa: a noqa comment can't hide a problem from the build check (Nov 18, task 60)
+    # --ignore-noqa: a noqa comment can't hide a problem from the build check (task 60)
     r = _run([exe, "check", "--no-cache", "--isolated", "--ignore-noqa", "--output-format", "json",
               "--select", "E9,F63,F7,F82,F811,F401,F841", "--target-version", "py312", *rels], folder)
     if r is None:
@@ -101,20 +118,63 @@ def ruff_errors(folder: Path, rels: list[str]) -> list[str] | None:
         items = json.loads(r.stdout or "[]")
     except ValueError:
         return None
-    return _cap([(_rel(folder, i.get("filename", ""), rels), int((i.get("location") or {}).get("row") or 1),
+    return _listed([(_rel(folder, i.get("filename", ""), rels), int((i.get("location") or {}).get("row") or 1),
                   f"{i.get('code') or 'ruff'} {i.get('message', '')}") for i in items])
 
 
-def drop_unused_imports(folder: Path, rels: list[str]) -> list[str]:
-    """Unused imports (F401) taken out by ruff's own safe fix, with no model (the user's benchmarks, Nov 17: no dead
-    code, and the best use of the tools already here). Returns the files it changed; [] when ruff isn't here."""
+_KEEP = "  # noqa: F401  # smithy-keep"       # put on an earlier version's unused import for the fix, then taken off
+
+
+def _unused_imports(exe: str, folder: Path, rel: str) -> dict[str, list[int]]:
+    """{imported name: [lines]} for the file's unused imports (F401), as ruff names them."""
+    r = _run([exe, "check", "--no-cache", "--isolated", "--output-format", "json", "--select", "F401",
+              "--target-version", "py312", rel], folder)
+    try:
+        items = json.loads(r.stdout or "[]") if r is not None else []
+    except ValueError:
+        return {}
+    out: dict[str, list[int]] = {}
+    for i in items:
+        m = re.search(r"`([^`]+)`", i.get("message", ""))
+        if m:
+            out.setdefault(m.group(1), []).append(int((i.get("location") or {}).get("row") or 1))
+    return out
+
+
+def drop_unused_imports(folder: Path, rels: list[str], earlier: Path | None = None) -> list[str]:
+    """Unused imports (F401) taken out by ruff's own safe fix, with no model (no dead code, and the best use of the
+    tools already here). Returns the files it changed; [] when ruff isn't here.
+    `earlier`: the version this one is built from. An import that was already unused there stays: removing it
+    would be a change nobody asked for (fix 9r, task 99)."""
     exe = _tool("ruff", Path(sys.executable).parent / "ruff.exe")
     py = [r for r in rels if r.lower().endswith(".py")]
     if not exe or not py:
         return []
     before = {r: (folder / r).read_bytes() for r in py if (folder / r).exists()}
-    if _run([exe, "check", "--no-cache", "--isolated", "--select", "F401", "--fix", "--target-version", "py312",
-             *py], folder) is None:
+    marked: list[str] = []
+    for r, raw in before.items():
+        if earlier is None or not (earlier / r).is_file():
+            continue
+        old = set(_unused_imports(exe, earlier, r))
+        rows = sorted({n for name, ns in _unused_imports(exe, folder, r).items() if name in old for n in ns})
+        if not rows:
+            continue
+        lines = raw.decode("utf-8", errors="surrogateescape").split("\n")    # bytes: line ends kept as they are
+        for n in rows:
+            if 0 < n <= len(lines) and "#" not in lines[n - 1]:
+                end = "\r" if lines[n - 1].endswith("\r") else ""
+                lines[n - 1] = lines[n - 1].rstrip("\r") + _KEEP + end
+        (folder / r).write_bytes("\n".join(lines).encode("utf-8", errors="surrogateescape"))
+        marked.append(r)
+    ran = _run([exe, "check", "--no-cache", "--isolated", "--select", "F401", "--fix", "--target-version", "py312",
+                *py], folder)
+    for r in marked:                       # the marks come off whether or not ruff ran
+        f = folder / r
+        f.write_bytes(f.read_bytes().replace(_KEEP.encode("utf-8"), b""))
+    if ran is None:
+        for r, b in before.items():
+            if r in marked:
+                (folder / r).write_bytes(b)
         return []
     return [r for r, b in before.items() if (folder / r).read_bytes() != b]
 
@@ -134,13 +194,12 @@ def pyright_errors(folder: Path, rels: list[str]) -> list[str] | None:
             return None
         # only the clear-cut errors: a name or attribute that doesn't exist, a call with the wrong arguments.
         # "Maybe None" and type nits are left out: in tests they're mostly false alarms, and a fix round would
-        # chase them (Nov 16: task 56's tests got 3 of those and nothing real)
+        # chase them (task 56)
         cfg.write_text(json.dumps({"include": inc, "extraPaths": [extra],
                                    "typeCheckingMode": "off", "pythonVersion": "3.12",
                                    "reportUndefinedVariable": "error", "reportAttributeAccessIssue": "error",
                                    "reportCallIssue": "error",
-                                   # a "# type: ignore" can't hide a wrong call (Nov 18, task 60: two calls of
-                                   # record() missing 3 arguments each were silenced that way)
+                                   # a "# type: ignore" can't hide a wrong call (task 60)
                                    "enableTypeIgnoreComments": False,
                                    "reportMissingImports": "none", "reportMissingModuleSource": "none"}),
                        encoding="utf-8")
@@ -151,7 +210,7 @@ def pyright_errors(folder: Path, rels: list[str]) -> list[str] | None:
         diags = json.loads(r.stdout or "{}").get("generalDiagnostics", [])
     except ValueError:
         return None
-    return _cap([(_rel(folder, d.get("file", ""), rels), int(((d.get("range") or {}).get("start") or {}).get("line", 0)) + 1,
+    return _listed([(_rel(folder, d.get("file", ""), rels), int(((d.get("range") or {}).get("start") or {}).get("line", 0)) + 1,
                   "pyright: " + " ".join(str(d.get("message", "")).split()))
                  for d in diags if d.get("severity") == "error"])
 
@@ -179,7 +238,7 @@ def psa_errors(folder: Path, rels: list[str]) -> list[str] | None:
         num, _, msg = rest.partition("|")
         if num.strip().isdigit():
             found.append((paths.get(path, Path(path).name), int(num), msg.strip()))
-    return _cap(found)
+    return _listed(found)
 
 
 # ---------------------------------------------------------------- TypeScript, Java
@@ -199,7 +258,26 @@ def tsc_errors(folder: Path, rels: list[str]) -> list[str] | None:
             num = pos.split(",")[0]
             if num.isdigit():
                 found.append((_rel(folder, str(folder / path), rels), int(num), msg.strip()))
-    return _cap(found)
+    return _listed(found)
+
+
+def node_errors(folder: Path, rels: list[str]) -> list[str] | None:
+    """A JavaScript file's syntax error, by `node --check`: it parses the file, runs nothing (task 114)."""
+    exe = _tool("node", Path(os.environ.get("ProgramFiles", "")) / "nodejs" / "node.exe")
+    if not exe:
+        return None
+    found = []
+    for rel in rels:
+        r = _run([exe, "--check", rel], folder)
+        if r is None:
+            return None
+        if r.returncode == 0:
+            continue
+        lines = (r.stderr or "").splitlines()      # C:\build\a.js:12 / the code line / ^ / SyntaxError: msg
+        at = next((m for m in (re.match(r"^.+:(\d+)$", x.strip()) for x in lines) if m), None)
+        msg = next((x.strip() for x in lines if re.match(r"\w*Error: ", x.strip())), "it doesn't parse")
+        found.append((rel, int(at.group(1)) if at else 1, msg))
+    return _listed(found)
 
 
 def javac_errors(folder: Path, rels: list[str]) -> list[str] | None:
@@ -217,7 +295,7 @@ def javac_errors(folder: Path, rels: list[str]) -> list[str] | None:
             path, _, num = head.rpartition(":")
             if num.isdigit():
                 found.append((_rel(folder, str(folder / path), rels), int(num), msg.strip()))
-    return _cap(found)
+    return _listed(found)
 
 
 # ---------------------------------------------------------------- JSON fields asked for
@@ -336,6 +414,7 @@ CHECKERS = [  # (label, which files, checker)
     ("pyright", (".py",), pyright_errors),
     ("PSScriptAnalyzer", (".ps1", ".psm1"), psa_errors),
     ("TypeScript (tsc)", (".ts", ".tsx"), tsc_errors),
+    ("JavaScript (node --check)", (".js", ".mjs", ".cjs"), node_errors),
     ("Java (javac)", (".java",), javac_errors),
 ]
 

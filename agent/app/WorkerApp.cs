@@ -616,16 +616,27 @@ class ProvidersForm : Form
         Dim = Color.FromArgb(120, 140, 130), Gold = Color.FromArgb(231, 195, 104), Ok = Color.FromArgb(120, 200, 140),
         PurpleFill = Color.FromArgb(14, 16, 25), PurpleLine = Color.FromArgb(64, 53, 105), PurpleHover = Color.FromArgb(25, 24, 43);
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
-    readonly Panel body = new Panel();
+    // the list of providers. Each refresh builds a new one off screen and swaps it in, so the window never goes blank
+    // and keeps its scroll place; the old one is freed with its tooltips (Nov 25: it went blank and jumped to the top
+    // on every change, and the old controls were never freed)
+    Panel body = new BufferedPanel();
+    List<ToolTip> rowTips = new List<ToolTip>();
     readonly TextBox tokensDay = new TextBox(), usdDay = new TextBox();
     readonly Label footer = new Label();
     bool filling, refreshed;
     string nextFooter = "";
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    const int WM_SETREDRAW = 0x000B;
+    class BufferedPanel : Panel { public BufferedPanel() { DoubleBuffered = true; } }
     static void Hint(TextBox b, string text) { b.HandleCreated += (s, e) => SendMessage(b.Handle, 0x1501, (IntPtr)1, text); }  // EM_SETCUEBANNER
 
-    public ProvidersForm()
+    public ProvidersForm() : this(true) { }
+
+    // load = false only for tests\providers_refresh_harness.cs: it fills the list itself and nothing asks the worker
+    internal ProvidersForm(bool load)
     {
         Text = FirestarterApp.Name + ": providers";
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
@@ -646,6 +657,7 @@ class ProvidersForm : Form
 
         AddLabel(this, "Limit per day:", 16, 564, 140, Dim);
         tokensDay.SetBounds(160, 561, 100, 24); StyleBox(tokensDay); Controls.Add(tokensDay);
+        Hint(tokensDay, "no limit");                     // empty = no daily token limit for this worker (Nov 27)
         AddLabel(this, "tokens each,", 264, 564, 90, Dim);
         usdDay.SetBounds(356, 561, 60, 24); StyleBox(usdDay); Controls.Add(usdDay);
         AddLabel(this, "dollars in all (dollars count once prices are set)", 420, 564, 330, Dim);
@@ -667,7 +679,7 @@ class ProvidersForm : Form
         sort.Click += (s, e) => ThreadPool.QueueUserWorkItem(_ => { FirestarterApp.Run("switch-sort");
             try { BeginInvoke((Action)(() => { nextFooter = "Switch order sorted, most free first."; Reload(); })); } catch { } });
         footer.SetBounds(328, 602, 166, 40); footer.ForeColor = Dim; Controls.Add(footer);
-        Reload();
+        if (load) Reload();
     }
 
     static void StyleBox(TextBox t) { t.BackColor = PurpleFill; t.ForeColor = Ink; t.BorderStyle = BorderStyle.FixedSingle; }
@@ -702,9 +714,17 @@ class ProvidersForm : Form
 
     void Fill(Dictionary<string, object> m)
     {
+        // nothing read: the list stays as it was (not emptied), and the footer says so
+        if (m == null) { footer.Text = "Couldn't read the providers."; return; }
         filling = true;
-        body.Controls.Clear();
-        if (m == null) { footer.Text = "Couldn't read the providers."; filling = false; return; }
+        Panel old = body;
+        List<ToolTip> oldTips = rowTips;
+        int scrollY = -old.AutoScrollPosition.Y;
+        // the new list, built off screen (not on the window yet) at the old one's place and size
+        body = new BufferedPanel();
+        body.Bounds = old.Bounds; body.Anchor = old.Anchor; body.AutoScroll = true; body.BackColor = Bg;
+        rowTips = new List<ToolTip>();
+        body.SuspendLayout();
         tokensDay.Text = S(m, "max_tokens_per_day"); usdDay.Text = S(m, "max_usd_per_day");
         int y = 6;
         string section = "";
@@ -716,6 +736,22 @@ class ProvidersForm : Form
             if (sec != section) { section = sec; AddLabel(body, sec.ToUpper(), 6, y, 400, Gold, true); y += 26; }
             y += AddRow(p, y);
         }
+        body.ResumeLayout();
+        // swap in one step: the window doesn't draw until the new list is in place and scrolled to where the old one was
+        bool hold = IsHandleCreated;
+        if (hold) SendMessage(Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+        try
+        {
+            Controls.Add(body);
+            Controls.Remove(old);
+            body.AutoScrollPosition = new Point(0, scrollY);       // past the end it stops at the end
+        }
+        finally
+        {
+            if (hold) { SendMessage(Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero); Refresh(); }
+        }
+        old.Dispose();                                             // frees every control on it
+        foreach (var t in oldTips) t.Dispose();
         footer.Text = nextFooter != "" ? nextFooter : refreshed ? "Read .env and saved keys again at " + DateTime.Now.ToString("h:mm tt") + "." : "";
         nextFooter = "";
         refreshed = false;
@@ -743,14 +779,19 @@ class ProvidersForm : Form
                         : B(p, "paid_only") ? "Paid only" + (live != "" ? ": " + live : "")
                         : "Free: " + (live != "" ? live : free + (S(p, "free_checked") != "" ? " (checked " + Checked(S(p, "free_checked")) + ")" : ""))
                           + (B(p, "free_stale") ? ", worth re-checking" : "");
-            var fl = new LinkLabel(); fl.Text = text; fl.SetBounds(6, line, 540, 20); fl.AutoEllipsis = true;
+            // wraps onto as many lines as it needs (Nov 25: a long "Paid: ..." line was cut off with "...", and
+            // the switch-order box on its right means it can't simply grow wider)
+            // the window's own font: the list is built off the window, where it would still have the default font
+            // (Nov 25: measured in that, the second line came out 28 pixels tall and was cut; it needs 36)
+            int flH = WrappedHeight(text, Font, 540);
+            var fl = new LinkLabel(); fl.Text = text; fl.SetBounds(6, line, 540, flH);
             fl.LinkColor = fl.ActiveLinkColor = fl.VisitedLinkColor = unpriced || B(p, "free_stale") ? Gold
                          : bills != "" ? Ink : B(p, "paid_only") ? Dim : Ok;
-            if (bills != "") new ToolTip().SetToolTip(fl, "Paid because " + bills + ".");
+            if (bills != "") RowTip().SetToolTip(fl, "Paid because " + bills + ".");
             fl.LinkBehavior = LinkBehavior.HoverUnderline;
             if (src != "") fl.Click += (s, e) => { try { Process.Start(src); } catch { } };
             body.Controls.Add(fl);
-            line += 20;
+            line += flH;
         }
         string note = S(p, "note") + (trains ? " Its free tier may use what's sent for training." : "");
         bool addSecond = B(p, "can_add_second");      // a second account's key (Nov 16: a personal and a business one)
@@ -760,7 +801,7 @@ class ProvidersForm : Form
             var more = new LinkLabel(); more.Text = "Add a 2nd key"; more.LinkColor = more.ActiveLinkColor = more.VisitedLinkColor = Gold;
             more.LinkBehavior = LinkBehavior.HoverUnderline; more.SetBounds(560, line, 136, 20);
             more.TextAlign = ContentAlignment.TopRight; body.Controls.Add(more);
-            new ToolTip().SetToolTip(more, "A key from another " + label + " account: its own row, On switch, switch order and daily limit.");
+            RowTip().SetToolTip(more, "A key from another " + label + " account: its own row, On switch, switch order and daily limit.");
             more.Click += (s, e) => ThreadPool.QueueUserWorkItem(_ => { string r = FirestarterApp.Run("add-second " + name).Trim();
                 try { BeginInvoke((Action)(() => { if (r != "saved") ThemedBox.Show(this, r, Text); Reload(); })); } catch { } });
         }
@@ -801,13 +842,14 @@ class ProvidersForm : Form
         var model = new TextBox(); model.SetBounds(530, y2, 112, 24); StyleBox(model); model.Text = S(p, "model");
         Hint(model, "model name");
         body.Controls.Add(model);
-        var tip = new ToolTip(); tip.SetToolTip(model, "The model " + label + " runs, as its own site names it. Saved when you press Enter or leave the box.");
+        var tip = RowTip(); tip.SetToolTip(model, "The model " + label + " runs, as its own site names it. Saved when you press Enter or leave the box.");
         var result = AddLabel(body, "", 330, y, 266, Dim);
         result.TextAlign = ContentAlignment.TopRight; result.AutoEllipsis = true;
         // a long reason (a failed test, a "not ready") doesn't fit on the row: hover shows it, a click shows it
         // whole in a box that can be copied from (Nov 15: the reason for a failed test was cut off)
         string fullResult = "";
-        Action<string, Color> showResult = (r, c) => { fullResult = r; result.Text = r; result.ForeColor = c;
+        // a test's answer can come back after a refresh freed this row (Nov 25): then there is nothing to show it on
+        Action<string, Color> showResult = (r, c) => { if (result.IsDisposed) return; fullResult = r; result.Text = r; result.ForeColor = c;
             tip.SetToolTip(result, r); result.Cursor = r.Length > 40 ? Cursors.Hand : Cursors.Default; };
         result.Click += (s, e) => { if (fullResult.Length > 40) ThemedBox.Show(this, fullResult, label + " test"); };
         string problem = S(p, "problem");
@@ -863,6 +905,15 @@ class ProvidersForm : Form
         return y2 + 40 - y;
     }
 
+    // a tooltip for a row: kept with the list it belongs to, and freed with it on the next refresh
+    ToolTip RowTip() { var t = new ToolTip(); rowTips.Add(t); return t; }
+
+    // how tall a line of text is when it wraps at this width (one line: 20); tests\providers_wrap_harness.cs checks it
+    internal static int WrappedHeight(string text, Font font, int width)
+    {
+        return Math.Max(20, TextRenderer.MeasureText(text, font, new Size(width, int.MaxValue), TextFormatFlags.WordBreak).Height + 2);
+    }
+
     // "Switch order": 1st, 2nd... for the providers to use one after another as free tokens run out
     // (worker_cloud.py Chain; cloud.switch_order). "-" = not in it.
     void AddSwitchBox(Dictionary<string, object> p, string name, string label, int y, ToolTip tip)
@@ -904,10 +955,15 @@ class ProvidersForm : Form
 
     void SaveLimits()
     {
-        double t, u;
-        if (!double.TryParse(tokensDay.Text.Trim(), out t) || !double.TryParse(usdDay.Text.Trim(), out u) || t < 0 || u < 0)
-        { footer.Text = "Limits must be numbers, 0 or more."; return; }
-        string arg = "set-limits " + ((long)t) + " " + u.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        double t = 0, u;
+        // an empty tokens box = no daily token limit for this worker (Nov 27: the limit is The Smithy's, for its
+        // repeated test runs); the dollar limit always needs a number
+        bool noTokenLimit = tokensDay.Text.Trim() == "";
+        if ((!noTokenLimit && (!double.TryParse(tokensDay.Text.Trim(), out t) || t < 0)) ||
+            !double.TryParse(usdDay.Text.Trim(), out u) || u < 0)
+        { footer.Text = "Limits must be numbers, 0 or more (tokens may be left empty: no limit)."; return; }
+        string arg = "set-limits " + (noTokenLimit ? "none" : ((long)t).ToString()) + " " +
+                     u.ToString(System.Globalization.CultureInfo.InvariantCulture);
         ThreadPool.QueueUserWorkItem(_ => { string r = FirestarterApp.Run(arg).Trim();
             try { BeginInvoke((Action)(() => footer.Text = r == "saved" ? "Limits saved." : r)); } catch { } });
     }
@@ -1079,19 +1135,26 @@ class FirestarterForm : Form
         // a new site, built on this PC after a plan and a yes (site_builds.py; the user, Nov 16)
         var buildButton = MakeButton("New site build…", 22, gy + 234, 378);
         buildButton.Click += (s, e) => { using (var d = new SiteBuildForm()) d.ShowDialog(this); };
-        // Close Firestarter and its worker, the same as the window's X: in the first column, low down on the same row as
-        // "New site build...", with clear space above it (the user, Nov 21)
+        // the hosting over SFTP, read-only for now (site_sftp.py; proposal step 3, Dec 11 2026)
+        var sftpButton = MakeButton("Hosting (SFTP, FTPS)…", 22, gy + 272, 378);
+        sftpButton.Click += (s, e) => { using (var d = new SftpForm()) d.ShowDialog(this); };
         cur = g1;
-        var closeFs = MakeButton("Close " + FirestarterApp.Name, 150, gy + 234, 250);
+        // Firestarter's own passwords and keys (site_vault.py): in the first column, right above Close (the user, Dec 10 2026:
+        // "above the close Firestarter button"), on the same row as "New site build..."
+        var vaultButton = MakeButton("Passwords and keys…", 150, gy + 234, 250);
+        vaultButton.Click += (s, e) => { using (var d = new VaultForm()) d.ShowDialog(this); };
+        // Close Firestarter and its worker, the same as the window's X: in the first column, low down, with clear space
+        // above it (the user, Nov 21)
+        var closeFs = MakeButton("Close " + FirestarterApp.Name, 150, gy + 272, 250);
         closeFs.Click += (s, e) => AskClose();
         closeFs.FlatAppearance.BorderColor = Ember; closeFs.FlatAppearance.BorderSize = 2;   // the headings' orange, so it stands out
-        g1.Height = gy + 234 + 40;
+        g1.Height = gy + 272 + 40;
 #endif
 
 #if SMITHY
         g2.Height = gy + 158 + 40;
 #else
-        g2.Height = gy + 234 + 40;
+        g2.Height = gy + 272 + 40;
 #endif
         flow.Controls.Add(g1); flow.Controls.Add(g2);
         // the app minimizes itself on start (it lives on the taskbar), so the area is first measured while it is tiny and
@@ -2222,6 +2285,795 @@ class WordPressForm : Form
                 LoadList();
             })); } catch { }
         });
+    }
+}
+#endif
+
+#if !SMITHY
+// "Passwords and keys" window: Firestarter's own vault (site_vault.py, "worker.py vault-..."): the hosting token,
+// SFTP/FTPS login, SSH key, site tokens and download keys it needs. Kept protected by Windows on this PC only; the
+// list shows the last 4 characters at most. A secret goes to the worker on stdin, never on a command line. Copy puts
+// one on the clipboard (kept out of clipboard history and cloud sync) and clears it after 30 seconds; Copy and
+// Remove each ask first, with No as the default.
+// The Secret box. A one-line masked box keeps only the first line of a paste, so a paste is offered whole to Whole first
+// (true: taken, nothing goes into the box). Clip is where a paste reads from (a test gives its own text).
+class SecretBox : TextBox
+{
+    public Func<string> Clip = () => Clipboard.GetText();
+    public Func<string, bool> Whole;
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x302 && Whole != null)        // WM_PASTE: Ctrl+V, Shift+Insert and the right-click menu
+        {
+            string t = "";
+            try { t = Clip(); } catch { }
+            if (Whole(t)) return;
+        }
+        base.WndProc(ref m);
+    }
+}
+
+class VaultForm : Form
+{
+    static readonly Color Bg = Color.FromArgb(2, 7, 5), Ink = Color.FromArgb(200, 230, 210),
+        Dim = Color.FromArgb(120, 140, 130), Ember = FirestarterApp.Accent, Gold = Color.FromArgb(231, 195, 104),
+        PurpleFill = Color.FromArgb(14, 16, 25), PurpleLine = Color.FromArgb(64, 53, 105),
+        NameWrong = Color.FromArgb(58, 46, 14);         // the Name box when its name can't be used (dark gold)
+    // kept the same as site_vault.py's _NAME and NAME_RULE (tests\test_site_vault.py compares them)
+    const string NameRule = @"^[A-Za-z0-9][A-Za-z0-9 ._@+-]{0,253}\z";
+    const string NameRuleText = "Name: up to 254 letters, digits, spaces or . _ - @ +, starting with a letter or " +
+                                "digit (an email is fine).";
+
+    readonly ListBox list = new ListBox();
+    readonly TextBox name = new TextBox();
+    readonly SecretBox secret = new SecretBox();
+    string pasted;                                      // a paste of several lines (an SSH key), kept here so it stays hidden
+    readonly ComboBox kind = new ComboBox();
+    readonly Label result = new Label();
+    readonly Button save = new Button(), fromFile = new Button(), copy = new Button(), remove = new Button(), close = new Button();
+    readonly List<Dictionary<string, object>> items = new List<Dictionary<string, object>>();
+    readonly List<string> kinds = new List<string>();
+    readonly bool offline;                              // a test's window: asks the worker nothing
+    string keyFile = "";                                // an SSH key chosen with "From file...", sent on Save
+    System.Windows.Forms.Timer clearTimer;
+    string onClipboard;                                 // what Copy put there, until it is cleared
+
+    public VaultForm() : this(null, null) { }
+
+    // offline: the list and kinds a test gives, so nothing runs the worker
+    public VaultForm(List<Dictionary<string, object>> fakeList, Dictionary<string, object> fakeKinds)
+    {
+        offline = fakeList != null;
+        Text = "Firestarter: passwords and keys";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Bg; ForeColor = Ink;
+        Font = new Font("Segoe UI", 10f);
+
+        var head = new Label();
+        head.Text = "Firestarter's own passwords and keys (hosting, SFTP, site tokens), protected by Windows on this PC. " +
+                    "Only the last 4 characters are shown. Not for your personal passwords.";
+        // as tall as its text needs in the window's font (Dec 10 2026: a fixed 44 cut the third line off); the rest moves down
+        int dy = Math.Max(0, TextRenderer.MeasureText(head.Text, Font, new Size(528, 0), TextFormatFlags.WordBreak).Height + 4 - 44);
+        head.ForeColor = Dim; head.SetBounds(16, 12, 528, 44 + dy);
+        Controls.Add(head);
+        ClientSize = new Size(560, 470 + dy);
+        AutoAnchor.Fit(this, true);
+
+        list.SetBounds(16, 60 + dy, 528, 150);
+        list.BackColor = PurpleFill; list.ForeColor = Ink; list.BorderStyle = BorderStyle.FixedSingle;
+        list.SelectedIndexChanged += (s, e) => { bool on = Picked() != null; SetOn(copy, on); SetOn(remove, on); };
+        Controls.Add(list);
+
+        Style(copy, "Copy\u2026", 16, 218 + dy, 120);
+        SetOn(copy, false); copy.Click += (s, e) => { if (On(copy)) Copy(); };
+        Style(remove, "Remove\u2026", 146, 218 + dy, 120);
+        SetOn(remove, false); remove.Click += (s, e) => { if (On(remove)) Remove(); };
+
+        AddLabel("Name", 16, 268 + dy);
+        name.SetBounds(130, 264 + dy, 414, 26); name.MaxLength = 254;   // an email address can be this long
+        name.BackColor = PurpleFill; name.ForeColor = Ink; name.BorderStyle = BorderStyle.FixedSingle;
+        Controls.Add(name);
+        AddLabel("Kind", 16, 302 + dy);
+        kind.SetBounds(130, 298 + dy, 414, 26); kind.DropDownStyle = ComboBoxStyle.DropDownList;
+        kind.BackColor = PurpleFill; kind.ForeColor = Ink; kind.FlatStyle = FlatStyle.Flat;
+        kind.SelectedIndexChanged += (s, e) => KindChanged();
+        Controls.Add(kind);
+        AddLabel("Secret", 16, 336 + dy);
+        secret.SetBounds(130, 332 + dy, 300, 26); secret.UseSystemPasswordChar = true;
+        secret.BackColor = PurpleFill; secret.ForeColor = Ink; secret.BorderStyle = BorderStyle.FixedSingle;
+        secret.Whole = Paste;
+        secret.TextChanged += (s, e) => { if (secret.Text != "") pasted = null; };      // typing replaces the paste
+        Controls.Add(secret);
+        Style(fromFile, "From file\u2026", 440, 330 + dy, 104);
+        SetOn(fromFile, false); fromFile.Click += (s, e) => { if (On(fromFile)) PickKeyFile(); };
+
+        result.SetBounds(16, 368 + dy, 528, 44); result.ForeColor = Gold;
+        Controls.Add(result);
+        Style(save, "Save", 16, 420 + dy, 120);
+        save.Click += (s, e) => Save();
+        Style(close, "Close", 444, 420 + dy, 100);
+        close.Click += (s, e) => Close();
+        FormClosed += (s, e) => { if (clearTimer != null) clearTimer.Dispose(); ClearClipboard(); };   // closing early still clears it
+
+        if (offline) { FillKinds(fakeKinds); Fill(fakeList); }
+        else { LoadKinds(); LoadList(); }
+    }
+
+    // a button that can't be used yet stays enabled (Windows would draw its text greyed out, unreadable on the dark
+    // background: Dec 10 2026) but dim, and its click does nothing until it can be used
+    void SetOn(Button b, bool on) { b.Tag = on; b.ForeColor = on ? Ink : Dim; }
+    static bool On(Button b) { return b.Tag is bool && (bool)b.Tag; }
+
+    void AddLabel(string text, int x, int y)
+    {
+        var l = new Label(); l.Text = text; l.ForeColor = Dim; l.SetBounds(x, y, 110, 22);
+        Controls.Add(l);
+    }
+
+    void Style(Button b, string text, int x, int y, int w)
+    {
+        b.Text = text; b.SetBounds(x, y, w, 32);
+        b.FlatStyle = FlatStyle.Flat;
+        b.FlatAppearance.BorderColor = PurpleLine;
+        b.BackColor = PurpleFill; b.ForeColor = Ink;
+        Controls.Add(b);
+    }
+
+    static string Get(Dictionary<string, object> s, string k)
+    {
+        return s != null && s.ContainsKey(k) && s[k] != null ? Convert.ToString(s[k]) : "";
+    }
+
+    // a name goes on the command line in quotes (names are letters, digits, spaces, dots, dashes, underscores only)
+    static string Q(string s) { return "\"" + s.Replace("\"", "") + "\""; }
+
+    Dictionary<string, object> Picked()
+    {
+        int i = list.SelectedIndex;
+        return i >= 0 && i < items.Count ? items[i] : null;
+    }
+
+    void LoadKinds()
+    {
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Dictionary<string, object> got = null;
+            try { got = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(FirestarterApp.Run("vault-kinds")); } catch { }
+            try { BeginInvoke((Action)(() => FillKinds(got))); } catch { }
+        });
+    }
+
+    void FillKinds(Dictionary<string, object> got)
+    {
+        kind.Items.Clear(); kinds.Clear();
+        if (got != null) foreach (var k in got) { kinds.Add(k.Key); kind.Items.Add(Convert.ToString(k.Value)); }
+        if (kind.Items.Count > 0) kind.SelectedIndex = 0;
+        else result.Text = "Couldn't read the kinds from the worker.";
+    }
+
+    void KindChanged()
+    {
+        bool key = kind.SelectedIndex >= 0 && kinds[kind.SelectedIndex] == "ssh-key";
+        SetOn(fromFile, key);
+        if (!ManyLines) pasted = null;
+        if (!key) keyFile = "";
+        secret.Enabled = !key || keyFile == "";
+    }
+
+    void LoadList()
+    {
+        list.Items.Clear(); items.Clear();
+        list.Items.Add("Loading…");
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            List<Dictionary<string, object>> got = null;
+            try
+            {
+                var raw = new JavaScriptSerializer().Deserialize<System.Collections.ArrayList>(FirestarterApp.Run("vault-list"));
+                got = new List<Dictionary<string, object>>();
+                foreach (var o in raw) got.Add((Dictionary<string, object>)o);
+            }
+            catch { }
+            try { BeginInvoke((Action)(() => Fill(got))); } catch { }
+        });
+    }
+
+    void Fill(List<Dictionary<string, object>> got)
+    {
+        list.Items.Clear(); items.Clear();
+        if (got == null) { list.Items.Add("Couldn't read the vault."); return; }
+        foreach (var d in got)
+        {
+            items.Add(d);
+            list.Items.Add(Get(d, "name") + "   (" + Get(d, "label") + ")   " + Get(d, "shown") +
+                           (Get(d, "saved") != "" ? "   saved " + Get(d, "saved") : ""));
+        }
+        if (items.Count == 0) list.Items.Add("Nothing saved yet.");
+        SetOn(copy, false); SetOn(remove, false);
+    }
+
+    // the kinds site_vault.py keeps with their line breaks (MULTI_LINE)
+    bool ManyLines { get { return kind.SelectedIndex >= 0 && (kinds[kind.SelectedIndex] == "ssh-key" || kinds[kind.SelectedIndex] == "other"); } }
+
+    bool Paste(string text)
+    {
+        if (text.TrimEnd('\r', '\n').IndexOfAny(new[] { '\r', '\n' }) < 0) return false;   // one line: an ordinary paste
+        result.ForeColor = Gold;
+        if (!ManyLines) { result.Text = "This kind is one line; paste it without line breaks."; return true; }
+        secret.Text = "";
+        pasted = text.Replace("\r\n", "\n").Replace('\r', '\n');
+        result.ForeColor = Ink;
+        result.Text = "Pasted " + pasted.TrimEnd('\n').Split('\n').Length + " lines, kept hidden. Save keeps them all.";
+        return true;
+    }
+
+    // what Save sends
+    string Value() { return keyFile != "" ? File.ReadAllText(keyFile) : pasted ?? secret.Text; }
+
+    void PickKeyFile()
+    {
+        using (var d = new OpenFileDialog())
+        {
+            d.Title = "Choose the SSH private key file";
+            d.Filter = "All files (*.*)|*.*";
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            var info = new FileInfo(d.FileName);
+            if (info.Length > 20000) { result.ForeColor = Gold; result.Text = "That file is too big to be an SSH key."; return; }
+            keyFile = d.FileName;
+            secret.Text = ""; pasted = null; secret.Enabled = false;
+            result.ForeColor = Ink; result.Text = "Key file chosen: " + info.Name + ". Save keeps a protected copy.";
+        }
+    }
+
+    void Save()
+    {
+        string n = name.Text.Trim();
+        name.BackColor = PurpleFill;
+        if (n == "" || kind.SelectedIndex < 0) { result.ForeColor = Gold; result.Text = "Give it a name and a kind."; return; }
+        // the same rule as site_vault.py's names, checked here so a name it would refuse doesn't clear the secret box
+        if (!System.Text.RegularExpressions.Regex.IsMatch(n, NameRule))
+        {
+            name.BackColor = NameWrong; name.Focus();
+            result.ForeColor = Gold; result.Text = NameRuleText; return;
+        }
+        string value;
+        try { value = Value(); }
+        catch (Exception ex) { result.ForeColor = Gold; result.Text = "Couldn't read the key file: " + ex.Message; return; }
+        if (value == "") { result.ForeColor = Gold; result.Text = "The secret is empty."; return; }
+        string k = kinds[kind.SelectedIndex];
+        foreach (var d in items)
+            if (Get(d, "name") == n && ThemedBox.Show(this, "\"" + n + "\" is already saved. Replace it?", "Firestarter: passwords and keys",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        save.Enabled = false;
+        secret.Text = ""; pasted = null;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string o;
+            // as base64 of its UTF-8 bytes: .NET Framework can't set stdin to UTF-8, so other characters would change on the way
+            try { o = FirestarterApp.RunWithInput("vault-add " + Q(n) + " " + k + " --b64",
+                                                  Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value))); }
+            catch (Exception ex) { o = "Not saved: " + ex.Message; }
+            value = null;
+            try { BeginInvoke((Action)(() => {
+                save.Enabled = true;
+                result.ForeColor = o.StartsWith("saved") ? Ember : Gold;
+                result.Text = o.StartsWith("saved") ? "Saved \"" + n + "\"." : o;
+                if (o.StartsWith("saved")) { name.Text = ""; keyFile = ""; KindChanged(); }
+                LoadList();
+            })); } catch { }
+        });
+    }
+
+    void Remove()
+    {
+        var d = Picked();
+        if (d == null) return;
+        string n = Get(d, "name");
+        if (ThemedBox.Show(this, "Remove \"" + n + "\" from Firestarter's vault?\n\nThis can't be undone here.", "Firestarter: passwords and keys",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string o = "";
+            try { o = FirestarterApp.Run("vault-remove " + Q(n)).Trim(); } catch (Exception ex) { o = ex.Message; }
+            try { BeginInvoke((Action)(() => { result.ForeColor = o == "removed" ? Ember : Gold;
+                result.Text = o == "removed" ? "Removed \"" + n + "\"." : o; LoadList(); })); } catch { }
+        });
+    }
+
+    void Copy()
+    {
+        var d = Picked();
+        if (d == null) return;
+        string n = Get(d, "name");
+        if (ThemedBox.Show(this, "Copy \"" + n + "\" to the clipboard?\n\nIt is cleared after 30 seconds and kept out of clipboard history.",
+                "Firestarter: passwords and keys", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            string o = "";
+            try { o = FirestarterApp.Run("vault-reveal " + Q(n)); } catch { }
+            if (o.EndsWith("\r\n")) o = o.Substring(0, o.Length - 2); else if (o.EndsWith("\n")) o = o.Substring(0, o.Length - 1);
+            try { BeginInvoke((Action)(() => PutOnClipboard(n, o))); } catch { }
+        });
+    }
+
+    void PutOnClipboard(string n, string value)
+    {
+        if (value == "" || value.StartsWith("no such name")) { result.ForeColor = Gold; result.Text = "Couldn't read \"" + n + "\"."; return; }
+        var data = new DataObject();
+        data.SetData(DataFormats.UnicodeText, value);
+        // kept out of Windows' clipboard history and cloud clipboard (the formats Windows reads for that)
+        data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(new byte[] { 0, 0, 0, 0 }));
+        data.SetData("CanIncludeInClipboardHistory", new MemoryStream(new byte[] { 0, 0, 0, 0 }));
+        data.SetData("CanUploadToCloudClipboard", new MemoryStream(new byte[] { 0, 0, 0, 0 }));
+        try { Clipboard.SetDataObject(data, false); }
+        catch { result.ForeColor = Gold; result.Text = "The clipboard is busy; try again."; return; }
+        result.ForeColor = Ember; result.Text = "\"" + n + "\" is on the clipboard for 30 seconds.";
+        if (clearTimer != null) clearTimer.Dispose();
+        clearTimer = new System.Windows.Forms.Timer();
+        clearTimer.Interval = 30000;
+        onClipboard = value;
+        clearTimer.Tick += (s, e) => { clearTimer.Stop(); ClearClipboard(); if (!IsDisposed) result.Text = "Clipboard cleared."; };
+        clearTimer.Start();
+    }
+
+    // clears the clipboard only if it still holds what Copy put there (something copied since is left alone)
+    void ClearClipboard()
+    {
+        if (onClipboard == null) return;
+        try { if (Clipboard.ContainsText() && Clipboard.GetText() == onClipboard) Clipboard.Clear(); } catch { }
+        onClipboard = null;
+    }
+}
+
+// "Hosting" window, SFTP or FTPS (site_sftp.py, "worker.py sftp-..."): the connection settings (no secrets: the SSH key and
+// its passphrase, or the password, are picked by their names in Passwords and keys; "Connect by" chooses SFTP or FTPS,
+// "Log in with" key or password for SFTP; FTPS takes a password only),
+// Check connection, and a folder list that only looks. The
+// first check shows the server's fingerprint; Trust saves it only after the user's yes (No is the default). A server
+// whose key changed is refused until the user trusts the new key. Nothing here uploads, changes or deletes anything.
+class SftpForm : Form
+{
+    static readonly Color Bg = Color.FromArgb(2, 7, 5), Ink = Color.FromArgb(200, 230, 210),
+        Dim = Color.FromArgb(120, 140, 130), Ember = FirestarterApp.Accent, Gold = Color.FromArgb(231, 195, 104),
+        PurpleFill = Color.FromArgb(14, 16, 25), PurpleLine = Color.FromArgb(64, 53, 105);
+    const string NoPassphrase = "(none)";
+
+    readonly TextBox host = new TextBox(), port = new TextBox(), user = new TextBox(), folder = new TextBox();
+    readonly ComboBox protocol = new ComboBox(), key = new ComboBox(), pass = new ComboBox(), password = new ComboBox();
+    readonly Label passwordOnly = new Label();
+    List<Dictionary<string, object>> entries;            // Passwords and keys, names and kinds only
+    bool Ftps { get { return protocol.SelectedIndex == 1; } }
+    readonly RadioButton useKey = new RadioButton(), usePassword = new RadioButton();
+    readonly ListBox list = new ListBox();
+    readonly Label result = new Label();
+    readonly Button save = new Button(), check = new Button(), trust = new Button(), close = new Button(), servers = new Button();
+    Dictionary<string, object> trusted;                 // server -> fingerprint, for "Trusted servers"
+    Func<Dictionary<string, object>> readShow;          // "sftp-show", read again at each "Trusted servers" press
+    bool reading;                                       // that read is under way
+    readonly bool offline;                              // a test's window: asks the worker nothing
+    string seen = "";                                   // the fingerprint the last check showed, for Trust
+    bool changedKey;                                    // that server showed a key other than the approved one
+
+    public SftpForm() : this(null, null) { }
+
+    public SftpForm(Dictionary<string, object> fakeShow, List<Dictionary<string, object>> fakeVault)
+    {
+        offline = fakeShow != null;
+        readShow = () => offline ? fakeShow : Json(FirestarterApp.Run("sftp-show"));
+        Text = "Firestarter: hosting";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Bg; ForeColor = Ink;
+        Font = new Font("Segoe UI", 10f);
+
+        var head = new Label();
+        head.Text = "Firestarter's connection to your hosting, by SFTP or FTPS (encrypted FTP). For now it only looks: it " +
+                    "lists folders and changes nothing. Keys and passwords are picked from Passwords and keys.";
+        int hh = TextRenderer.MeasureText(head.Text, Font, new Size(528, 0), TextFormatFlags.WordBreak).Height + 4;
+        head.ForeColor = Dim; head.SetBounds(16, 12, 528, hh);
+        Controls.Add(head);
+
+        int y = head.Bottom + 10;
+        Pick("Connect by", protocol, y); y += 34;
+        protocol.Items.Add("SFTP (usually port 22)"); protocol.Items.Add("FTPS, encrypted FTP (usually port 21)");
+        protocol.SelectedIndex = 0;
+        Field("Host", host, y, 414, 253); y += 34;
+        Field("Port", port, y, 80, 5); y += 34;
+        Field("User", user, y, 414, 254); y += 34;
+        AddLabel("Log in with", y);
+        Radio(useKey, "SSH key", 130, y); Radio(usePassword, "Password", 250, y);
+        useKey.Checked = true;
+        useKey.CheckedChanged += (s, e) => AuthChanged();
+        passwordOnly.Text = "Password (FTPS has no SSH keys)"; passwordOnly.ForeColor = Dim; passwordOnly.SetBounds(130, y + 4, 414, 22);
+        passwordOnly.Visible = false;
+        Controls.Add(passwordOnly);
+        y += 34;
+        Pick("SSH key", key, y); y += 34;
+        Pick("Passphrase", pass, y); y += 34;
+        Pick("Password", password, y); y += 34;
+        AuthChanged();
+        protocol.SelectedIndexChanged += (s, e) => ProtocolChanged();
+        Field("Start folder", folder, y, 414, 500); y += 40;
+
+        Style(save, "Save", 16, y, 64);
+        save.Click += (s, e) => Run(false);
+        Style(check, "Check connection", 86, y, 136);
+        check.Click += (s, e) => Run(true);
+        Style(trust, "Trust this server…", 228, y, 144);
+        SetOn(trust, false); trust.Click += (s, e) => { if (On(trust)) Trust(); };
+        Style(servers, "Trusted servers…", 378, y, 166);
+        servers.Click += (s, e) => OpenTrusted();
+        y += 42;
+        result.SetBounds(16, y, 528, 88); result.ForeColor = Ink;
+        Controls.Add(result);
+        y += 92;
+        list.SetBounds(16, y, 528, 140);
+        list.BackColor = PurpleFill; list.ForeColor = Ink; list.BorderStyle = BorderStyle.FixedSingle;
+        Controls.Add(list);
+        y += 148;
+        Style(close, "Close", 444, y, 100);
+        close.Click += (s, e) => Close();
+        CancelButton = close;                           // Escape closes, changing nothing
+        ClientSize = new Size(560, y + 32 + 14);
+        // on a screen too short for it, the window scrolls: the content keeps its full size
+        Size full = ClientSize;
+        servers.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;     // stays beside Trust (set once the width is)
+        AutoScroll = true; AutoScrollMinSize = full;
+        AutoAnchor.Fit(this, true);
+        Load += (s, e) => KeepOnScreen(full);
+
+        if (offline) Fill(fakeShow, fakeVault);
+        else Load += (s, e) => LoadAll();
+    }
+
+    void SetOn(Button b, bool on) { b.Tag = on; b.ForeColor = on ? Ink : Dim; }
+    static bool On(Button b) { return b.Tag is bool && (bool)b.Tag; }
+
+    void AddLabel(string text, int y)
+    {
+        var l = new Label(); l.Text = text; l.ForeColor = Dim; l.SetBounds(16, y + 4, 110, 22);
+        Controls.Add(l);
+    }
+
+    void Field(string label, TextBox t, int y, int w, int max)
+    {
+        AddLabel(label, y);
+        t.SetBounds(130, y, w, 26); t.MaxLength = max;
+        t.BackColor = PurpleFill; t.ForeColor = Ink; t.BorderStyle = BorderStyle.FixedSingle;
+        Controls.Add(t);
+    }
+
+    void Pick(string label, ComboBox c, int y)
+    {
+        AddLabel(label, y);
+        c.SetBounds(130, y, 414, 26); c.DropDownStyle = ComboBoxStyle.DropDownList;
+        c.BackColor = PurpleFill; c.ForeColor = Ink; c.FlatStyle = FlatStyle.Flat;
+        Controls.Add(c);
+    }
+
+    void Style(Button b, string text, int x, int y, int w)
+    {
+        b.Text = text; b.SetBounds(x, y, w, 32);
+        b.FlatStyle = FlatStyle.Flat;
+        b.FlatAppearance.BorderColor = PurpleLine;
+        b.BackColor = PurpleFill; b.ForeColor = Ink;
+        Controls.Add(b);
+    }
+
+    void Radio(RadioButton r, string text, int x, int y)
+    {
+        r.Text = text; r.SetBounds(x, y + 2, 110, 24); r.ForeColor = Ink; r.FlatStyle = FlatStyle.Flat;
+        Controls.Add(r);
+    }
+
+    // key or password: only the boxes for the chosen way can be used (FTPS: a password only, so no choice is shown)
+    void AuthChanged()
+    {
+        bool keyed = !Ftps && useKey.Checked;
+        useKey.Visible = usePassword.Visible = !Ftps; passwordOnly.Visible = Ftps;
+        key.Enabled = pass.Enabled = keyed;
+        password.Enabled = !keyed;
+    }
+
+    // the usual port follows the choice (another number is left alone), and so do the passwords offered
+    void ProtocolChanged()
+    {
+        if (port.Text.Trim() == (Ftps ? "22" : "21")) port.Text = Ftps ? "21" : "22";
+        FillPasswords(Convert.ToString(password.SelectedItem));
+        AuthChanged();
+    }
+
+    void FillPasswords(string chosen)
+    {
+        password.Items.Clear();
+        if (entries != null)
+            foreach (var d in entries)
+                if (Get(d, "kind") == (Ftps ? "ftps-password" : "sftp-password")) password.Items.Add(Get(d, "name"));
+        password.SelectedIndex = password.Items.Count == 0 ? -1 : Math.Max(0, password.Items.IndexOf(chosen));
+    }
+
+    static string Get(Dictionary<string, object> s, string k)
+    {
+        return s != null && s.ContainsKey(k) && s[k] != null ? Convert.ToString(s[k]) : "";
+    }
+
+    // one argument on the worker's command line: no quotes inside, no backslash before the closing quote
+    static string Q(string s) { return "\"" + s.Replace("\"", "").TrimEnd('\\') + "\""; }
+
+    // the sftp-set command for what the boxes say, or null (and why) when the chosen way has nothing picked
+    string SetArgs(out string why)
+    {
+        why = null;
+        string args = "sftp-set " + Q(host.Text.Trim()) + " " + Q(port.Text.Trim()) + " " + Q(user.Text.Trim()) + " " + Q(folder.Text.Trim());
+        if (!Ftps && useKey.Checked)
+        {
+            if (key.SelectedIndex < 0) { why = "Pick the SSH key (save it in Passwords and keys first, kind \"SSH private key\")."; return null; }
+            string pp = pass.SelectedIndex > 0 ? Convert.ToString(pass.SelectedItem) : "";
+            return args + " --key " + Q(Convert.ToString(key.SelectedItem)) + (pp != "" ? " --passphrase " + Q(pp) : "");
+        }
+        if (password.SelectedIndex < 0) { why = "Pick the password (save it in Passwords and keys first, kind \"" + (Ftps ? "FTPS" : "SFTP") + " password\")."; return null; }
+        return args + " --password " + Q(Convert.ToString(password.SelectedItem)) + (Ftps ? " --ftps" : "");
+    }
+
+    static Dictionary<string, object> Json(string text)
+    {
+        try { return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text); } catch { return null; }
+    }
+
+    void Say(string text, Color c) { result.ForeColor = c; result.Text = text; }
+
+    void LoadAll()
+    {
+        Say("Loading…", Dim);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Dictionary<string, object> show = null; List<Dictionary<string, object>> vault = null;
+            try
+            {
+                show = Json(FirestarterApp.Run("sftp-show"));
+                var raw = new JavaScriptSerializer().Deserialize<System.Collections.ArrayList>(FirestarterApp.Run("vault-list"));
+                vault = new List<Dictionary<string, object>>();
+                foreach (var o in raw) vault.Add((Dictionary<string, object>)o);
+            }
+            catch { }
+            try { BeginInvoke((Action)(() => Fill(show, vault))); } catch { }
+        });
+    }
+
+    void Fill(Dictionary<string, object> show, List<Dictionary<string, object>> vault)
+    {
+        var s = show != null && show.ContainsKey("settings") ? show["settings"] as Dictionary<string, object> : null;
+        entries = vault;
+        TakeTrusted(show);
+        protocol.SelectedIndex = Get(s, "protocol") == "ftps" ? 1 : 0;      // before the port, which it may move
+        host.Text = Get(s, "host"); port.Text = Get(s, "port") != "" ? Get(s, "port") : "22";
+        user.Text = Get(s, "user"); folder.Text = Get(s, "folder");
+        key.Items.Clear(); pass.Items.Clear(); pass.Items.Add(NoPassphrase);
+        if (vault != null)
+            foreach (var d in vault)
+            {
+                if (Get(d, "kind") == "ssh-key") key.Items.Add(Get(d, "name"));
+                if (Get(d, "kind") == "ssh-key-passphrase") pass.Items.Add(Get(d, "name"));
+            }
+        key.SelectedIndex = key.Items.Count == 0 ? -1 : Math.Max(0, key.Items.IndexOf(Get(s, "key")));
+        pass.SelectedIndex = Math.Max(0, pass.Items.IndexOf(Get(s, "passphrase")));
+        FillPasswords(Get(s, "password"));
+        bool pw = Get(s, "auth") == "password" || (Get(s, "auth") == "" && key.Items.Count == 0 && password.Items.Count > 0);
+        usePassword.Checked = pw; useKey.Checked = !pw; AuthChanged();
+        if (vault == null) Say("Couldn't read the settings or Passwords and keys.", Gold);
+        else if (Ftps && password.Items.Count == 0)
+            Say("No FTPS password in Passwords and keys yet: save one there first.", Gold);
+        else if (!Ftps && key.Items.Count == 0 && password.Items.Count == 0)
+            Say("No SSH key or SFTP password in Passwords and keys yet: save one there first.", Gold);
+        else if (Get(show, "approved") != "") Say("Approved server: " + Get(show, "approved"), Dim);
+        else Say("Fill these in, then Check connection.", Dim);
+    }
+
+    // after the window is fitted to the screen: room for the scroll bar, and all of it inside the free area
+    void KeepOnScreen(Size full)
+    {
+        if (ClientSize.Height < full.Height) Width += SystemInformation.VerticalScrollBarWidth;
+        Rectangle wa = Screen.FromControl(this).WorkingArea;
+        Location = new Point(Math.Max(wa.Left, Math.Min(Left, wa.Right - Width)), Math.Max(wa.Top, Math.Min(Top, wa.Bottom - Height)));
+    }
+
+    // the trusted list from an "sftp-show" answer, and its count on the button; false: the answer had no list
+    bool TakeTrusted(Dictionary<string, object> show)
+    {
+        var t = show != null && show.ContainsKey("trusted") ? show["trusted"] as Dictionary<string, object> : null;
+        if (t != null) trusted = t;
+        ShowCount();
+        return t != null;
+    }
+
+    void ShowCount() { servers.Text = trusted == null ? "Trusted servers…" : "Trusted servers (" + trusted.Count + ")…"; }
+
+    // read the list now (the window may still be loading), then open it
+    void OpenTrusted()
+    {
+        if (reading) return;
+        reading = true; servers.Text = "Loading…";
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Dictionary<string, object> show = null;
+            try { show = readShow(); } catch { }
+            try { BeginInvoke((Action)(() => {
+                reading = false;
+                if (!TakeTrusted(show)) { Say("Couldn't read the trusted servers.", Gold); return; }
+                using (var d = new TrustedForm(trusted, offline)) { d.ShowDialog(this); trusted = d.Trusted; }
+                ShowCount();
+            })); } catch { }
+        });
+    }
+
+    // Save the settings; with check, connect too (and list the start folder if the server is approved)
+    void Run(bool connect)
+    {
+        string why, args = SetArgs(out why);
+        if (args == null) { Say(why, Gold); return; }
+        save.Enabled = check.Enabled = false; SetOn(trust, false); list.Items.Clear();
+        Say(connect ? "Connecting…" : "Saving…", Dim);
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            var saved = offline ? null : Json(FirestarterApp.Run(args));
+            Dictionary<string, object> got = null;
+            if (saved != null && saved.ContainsKey("saved") && connect) got = Json(FirestarterApp.Run("sftp-check"));
+            try { BeginInvoke((Action)(() => {
+                save.Enabled = check.Enabled = true;
+                if (saved == null || !saved.ContainsKey("saved")) Say("Not saved: " + (saved != null ? Get(saved, "error") : "the worker didn't answer"), Gold);
+                else if (!connect) Say("Saved.", Ember);
+                else ShowCheck(got);
+            })); } catch { }
+        });
+    }
+
+    void ShowCheck(Dictionary<string, object> d)
+    {
+        string status = Get(d, "status"), fp = Get(d, "fingerprint"), names = Get(d, "names");
+        changedKey = false; seen = ""; SetOn(trust, false);
+        if (status == "ok") { Say("Connected to the approved server (" + fp + "). Folder: " + Get(d, "folder"), Ember); ListFolder(); }
+        else if (status == "new-server")
+        {
+            seen = fp; SetOn(trust, true);
+            if (Ftps)
+                Say("Its certificate doesn't check out for this host name" + (names != "" ? "; it is for " + names : "") +
+                    ". If your host gives that name, put it in Host. Or compare this and Trust:\n" + fp, Ink);
+            else
+                Say("First connection to this server. Its fingerprint:\n" + fp + "\nCompare it with the one your host gives, then Trust.", Ink);
+        }
+        else if (status == "changed")
+        {
+            seen = fp; changedKey = true; SetOn(trust, true);
+            Say("Refused: this server's " + (Ftps ? "certificate" : "key") + " is not the one you approved, so nothing was sent to it. " +
+                "Ask your host whether they changed it.\nNow: " + fp, Gold);
+        }
+        else Say(d == null ? "The worker didn't answer." : Get(d, "message"), Gold);
+    }
+
+    void Trust()
+    {
+        string ask = (changedKey ? "This server's " + (Ftps ? "certificate" : "key") + " CHANGED since you approved it.\n\nOnly trust the new one if " +
+                      "your host confirms they changed it.\n\n" : "Trust this server?\n\n") + "Fingerprint: " + seen +
+                     "\n\nOnly if it matches the one your host gives. After this, any other from it is refused.";
+        if (ThemedBox.Show(this, ask, "Firestarter: hosting", MessageBoxButtons.YesNo,
+                changedKey ? MessageBoxIcon.Warning : MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        string fp = seen;
+        SetOn(trust, false);
+        if (offline) return;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            var t = Json(FirestarterApp.Run("sftp-trust " + Q(fp)));
+            var got = t != null && t.ContainsKey("trusted") ? Json(FirestarterApp.Run("sftp-check")) : null;
+            var now = Json(FirestarterApp.Run("sftp-show"));
+            try { BeginInvoke((Action)(() => {
+                TakeTrusted(now);
+                if (got != null) ShowCheck(got);
+                else Say("Not trusted: " + (t != null ? Get(t, "error") : "the worker didn't answer"), Gold);
+            })); } catch { }
+        });
+    }
+
+    void ListFolder()
+    {
+        if (offline) return;
+        list.Items.Clear(); list.Items.Add("Loading…");
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            var d = Json(FirestarterApp.Run("sftp-list"));
+            try { BeginInvoke((Action)(() => FillList(d))); } catch { }
+        });
+    }
+
+    void FillList(Dictionary<string, object> d)
+    {
+        list.Items.Clear();
+        if (d == null || !d.ContainsKey("entries")) { list.Items.Add("Couldn't list it: " + Get(d, "error")); return; }
+        foreach (var o in (System.Collections.ArrayList)d["entries"])
+        {
+            var e = (Dictionary<string, object>)o;
+            bool isFolder = Get(e, "folder") == "True";
+            list.Items.Add((isFolder ? "[folder]  " : "") + Get(e, "name") + (isFolder ? "" : "   " + Get(e, "size") + " bytes") +
+                           "   " + Get(e, "modified"));
+        }
+        if (list.Items.Count == 0) list.Items.Add("(empty folder)");
+        if (Get(d, "cut") == "True") list.Items.Add("… more not shown");
+    }
+}
+
+// "Trusted servers": the servers approved in the hosting window. Removing one (after a yes; No is the default) only makes
+// Firestarter ask about that server again; nothing changes on the server or in Passwords and keys.
+class TrustedForm : Form
+{
+    readonly ListBox list = new ListBox();
+    readonly Label result = new Label();
+    readonly Button remove = new Button(), close = new Button();
+    readonly List<string> names = new List<string>();
+    public Dictionary<string, object> Trusted;           // what's left, for the hosting window
+    readonly bool offline;
+
+    public TrustedForm(Dictionary<string, object> trusted, bool offline)
+    {
+        this.offline = offline; Trusted = trusted;
+        Color ink = Color.FromArgb(200, 230, 210), fill = Color.FromArgb(14, 16, 25), line = Color.FromArgb(64, 53, 105);
+        Text = "Firestarter: trusted servers";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Color.FromArgb(2, 7, 5); ForeColor = ink;
+        Font = new Font("Segoe UI", 10f);
+        list.SetBounds(16, 16, 528, 150); list.HorizontalScrollbar = true;
+        list.BackColor = fill; list.ForeColor = ink; list.BorderStyle = BorderStyle.FixedSingle;
+        Controls.Add(list);
+        result.SetBounds(16, 174, 528, 44); result.ForeColor = Color.FromArgb(231, 195, 104);
+        Controls.Add(result);
+        remove.Text = "Remove…"; remove.SetBounds(16, 224, 130, 32);
+        close.Text = "Close"; close.SetBounds(444, 224, 100, 32);
+        foreach (var b in new[] { remove, close })
+        {
+            b.FlatStyle = FlatStyle.Flat; b.FlatAppearance.BorderColor = line; b.BackColor = fill; b.ForeColor = ink;
+            Controls.Add(b);
+        }
+        remove.Click += (s, e) => Remove();
+        close.Click += (s, e) => Close();
+        CancelButton = close;
+        ClientSize = new Size(560, 270);
+        AutoAnchor.Fit(this, true);
+        Fill();
+    }
+
+    void Fill()
+    {
+        list.Items.Clear(); names.Clear();
+        if (Trusted != null)
+            foreach (var t in Trusted)
+            {
+                names.Add(t.Key);
+                string shown = t.Key.StartsWith("ftps:") ? "FTPS  " + t.Key.Substring(5) : "SFTP  " + t.Key;
+                list.Items.Add(shown + "   " + Convert.ToString(t.Value));
+            }
+        if (names.Count == 0) result.Text = "No trusted servers.";
+    }
+
+    void Remove()
+    {
+        int i = list.SelectedIndex;
+        if (i < 0) { result.Text = "Pick a server in the list first."; return; }
+        string server = names[i];
+        if (ThemedBox.Show(this, "Stop trusting this server?\n\n" + Convert.ToString(list.Items[i]) +
+                "\n\nFirestarter will ask again the next time you connect to it.", "Firestarter: trusted servers",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (offline) return;
+        string o;
+        try { o = FirestarterApp.Run("sftp-forget \"" + server.Replace("\"", "") + "\""); } catch (Exception ex) { o = ex.Message; }
+        if (!o.Contains("\"forgot\"")) { result.Text = "Not removed: " + o; return; }
+        Trusted.Remove(server);
+        result.Text = "Removed.";
+        Fill();
     }
 }
 #endif

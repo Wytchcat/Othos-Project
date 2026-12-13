@@ -14,6 +14,8 @@ worker_engine.py.
     smithy.py add script WHAT
     smithy.py add build WHAT               a project from scratch: first a plan for your OK
                                            (questions, assumptions, files); --no-ask builds straight away
+    smithy.py add build --from FOLDER      a build from a request folder: its REQUEST.md, and its other files
+                                           (data, tests) copied in and locked (smithy_given.py)
     smithy.py reply ID yes|no|ANSWERS      answer a plan: yes builds it, no drops it, anything else
                                            is answers or changes and gets a revised plan
     smithy.py plans | plan ID              plans waiting for an answer (JSON, for the app)
@@ -27,6 +29,9 @@ worker_engine.py.
                                            "code" = the code is wrong, "both" = each is)
     smithy.py add joomla WHAT [--file PATH]
     smithy.py add followup ID QUESTION     (on a build: a new version)
+    smithy.py adopt ID FOLDER --request FILE --by WHO --expect PATH=HASH ... [--log FILE]
+                                           a version built outside The Smithy, recorded as the next version of
+                                           kept task ID (no model); refused unless only the listed files differ
     smithy.py add ... --provider NAME      on another model provider (worker_cloud.py; off by default)
     smithy.py cloud | set-provider NAME|local
     smithy.py list | status | types | log
@@ -55,6 +60,16 @@ def _add(kind: str, rest: list[str]) -> dict:
     rest = [r for r in rest if r != "--no-ask"]
     if no_ask and kind in ("build", "joomla"):
         return {**_add(kind, rest), "no_ask": True}
+    if "--from" in rest and kind == "build":             # a request folder: REQUEST.md, data and locked tests
+        i = rest.index("--from")
+        if i + 1 >= len(rest) or len(rest) > 2:
+            raise SystemExit("usage: smithy.py add build --from FOLDER [--no-ask]   (the request is the folder's "
+                             "REQUEST.md; nothing else goes on the line)")
+        import smithy_given
+        try:
+            return smithy_given.from_folder(Path(rest[i + 1]), SMITHY.results_dir)
+        except ValueError as e:
+            raise SystemExit(f"can't use that folder: {e}")
     if "--file" in rest:
         i = rest.index("--file")
         path, rest = rest[i + 1], rest[:i] + rest[i + 2:]
@@ -107,8 +122,30 @@ def _cloud(argv: list[str]) -> bool:
         else:
             print(smithy_jobs.tidy_text(smithy_jobs.open_work()))
         return True
-    if cmd == "scorecard":                               # the self-checks' numbers across tasks, per project (Nov 23)
+    if cmd == "scorecard":                               # the self-checks' numbers across tasks, per project
         print(smithy_jobs.scorecard_text())
+        return True
+    if cmd == "drift-false":                             # a self-check drift that was The Smithy's own mistake
+        if len(argv) < 4 or not argv[2].isdigit():
+            raise SystemExit("usage: smithy.py drift-false TASK WHY")
+        try:
+            print(smithy_jobs.mark_false_drift(int(argv[2]), " ".join(argv[3:])))
+        except ValueError as e:
+            raise SystemExit(f"can't do that: {e}")
+        return True
+    if cmd == "repeats":                                 # tests failing task after task, to decide on before a run
+        if len(argv) < 3 or not argv[2].isdigit() or (len(argv) > 3 and (argv[3] != "decide" or len(argv) < 7)):
+            raise SystemExit("usage: smithy.py repeats TASK [decide TEST test|code|later WHY]")
+        try:
+            if len(argv) > 3:
+                print(smithy_jobs.decide_repeat(int(argv[2]), argv[4], argv[5], " ".join(argv[6:])))
+                return True
+            text, undecided = smithy_jobs.repeats_for(int(argv[2]))
+        except ValueError as e:
+            raise SystemExit(f"can't do that: {e}")
+        print(text)
+        if undecided:
+            raise SystemExit(1)
         return True
     if cmd == "continue":                                # a stopped or failed build carries on where it was
         if len(argv) < 3 or not argv[2].isdigit():
@@ -132,6 +169,13 @@ def _cloud(argv: list[str]) -> bool:
             raise SystemExit("usage: smithy.py decide TASK_ID TEST_NAME test|code|both")
         try:
             print(smithy_jobs.decide(int(argv[2]), argv[3], argv[4].lower()))
+        except ValueError as e:
+            raise SystemExit(f"can't do that: {e}")
+        return True
+    if cmd == "adopt":                                   # a version built outside The Smithy, recorded as a task
+        import smithy_adopt
+        try:
+            print(smithy_adopt.cli(argv[2:]))
         except ValueError as e:
             raise SystemExit(f"can't do that: {e}")
         return True

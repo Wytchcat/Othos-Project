@@ -1,4 +1,4 @@
-# Othos-agent: exact package versions that work (pip freeze of .venv, Python 3.12.10, 2026-11-16, Othos v0.10.1).
+# Othos-agent: exact package versions that work (pip freeze of .venv, Python 3.12.10, 2026-12-11, Othos v0.10.1).
 # Every line must be name==version (checked by the git pre-commit hook). Don't edit by hand.
 # After installing or upgrading anything in .venv, re-lock with:
 #   powershell -ExecutionPolicy Bypass -File update-requirements.ps1
@@ -17,11 +17,13 @@ anthropic==2.8.0
 anyio==4.16.0
 attrs==26.1.0
 av==19.0.2
+bcrypt==5.1.0
 certifi==2026.10.23
 cffi==2.1.1
 charset-normalizer==3.5.2
 click==8.5.1
 colorama==0.4.6
+cryptography==51.0.1
 docstring_parser==0.18.0
 eval_type_backport==0.4.0
 filelock==4.2.9
@@ -38,6 +40,7 @@ httpx==0.28.1
 httpx2==2.16.0
 huggingface_hub==2.4.0
 idna==3.20
+invoke==3.0.3
 Jinja2==3.1.6
 jiter==0.19.0
 json_repair==0.63.5
@@ -73,6 +76,7 @@ opentelemetry-proto==1.45.2
 opentelemetry-sdk==1.45.2
 opentelemetry-semantic-conventions==0.66b2
 packaging==26.3
+paramiko==5.1.0
 pillow==13.0.0
 prometheus_client==0.26.0
 propcache==0.5.4
@@ -83,6 +87,7 @@ pydantic==2.14.3
 pydantic_core==2.50.4
 Pygments==2.21.0
 PyJWT==2.15.1
+PyNaCl==1.6.2
 pypdf==7.1.0
 python-dotenv==1.2.4
 PyYAML==6.0.3

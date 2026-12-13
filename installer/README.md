@@ -29,4 +29,11 @@ This makes `installer\OthosSetup.exe`. **Move it into the Othos folder, next to 
   "coming soon" note, if that window or the agent's `.venv` isn't there. The page itself makes
   no network call; it saves your answer in `agent\state\google-prompt.json` (answer,
   don't-ask-again, date).
+- Then it asks one more optional question, "Set an owner PIN?" (recommended if others use
+  this computer). **Not now** is the default. **Set PIN** takes the PIN twice
+  (hidden; tick **Show password** to see it) and hands it to
+  Othos's own `agent\ownerpin.py`, which stores it; the installer never saves the PIN anywhere
+  and never puts it on a command line. It's skipped if a PIN is already set. Your answer is
+  saved in `agent\state\owner-pin-prompt.json` (answer, don't-ask-again, date). You can set or
+  change it later in the Othos window.
 - The source is `OthosSetup.cs` (C# 5, one file).

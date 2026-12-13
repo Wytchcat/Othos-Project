@@ -36,7 +36,11 @@ static class OwnerPin
     // what a test sees of each run: the arguments only (the PIN never is one)
     internal static readonly List<string> ArgsSent = new List<string>();
 
+    internal static int TimeoutMs = 30000;   // a test makes it short
+
     // Runs ownerpin.py with these arguments, writing `stdin` to it (the PIN lines). Returns what it printed.
+    // The PIN goes as UTF-8 bytes whatever the PC's own encoding is, and "utf-8-sig" makes Python drop the marker (BOM)
+    // that Windows puts in front of it when the console is UTF-8; without both, the PIN that arrives isn't the one typed.
     internal static string Run(string args, string stdin, out int exitCode)
     {
         exitCode = -1;
@@ -54,16 +58,29 @@ static class OwnerPin
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             psi.StandardOutputEncoding = System.Text.Encoding.UTF8;
-            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8-sig";
             using (var p = Process.Start(psi))
             {
-                if (stdin != null) p.StandardInput.Write(stdin);
+                var o = new System.Text.StringBuilder();
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) lock (o) o.AppendLine(e.Data); };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();   // emptied and thrown away
+                if (stdin != null)
+                {
+                    byte[] bytes = new System.Text.UTF8Encoding(false).GetBytes(stdin);
+                    p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                    p.StandardInput.BaseStream.Flush();
+                    Array.Clear(bytes, 0, bytes.Length);
+                }
                 p.StandardInput.Close();
-                string o = p.StandardOutput.ReadToEnd();
-                p.StandardError.ReadToEnd();
-                p.WaitForExit(30000);
+                if (!p.WaitForExit(TimeoutMs))
+                {
+                    try { p.Kill(); } catch { }
+                    return "Othos's PIN program took too long to answer.";
+                }
+                p.WaitForExit();   // the last of what it printed
                 exitCode = p.ExitCode;
-                return o.Trim();
+                lock (o) return o.ToString().Trim('\ufeff', ' ', '\r', '\n');
             }
         }
         catch (Exception ex) { return "Couldn't run the PIN program: " + ex.Message; }
@@ -176,6 +193,24 @@ static class OwnerPin
         return b;
     }
 
+    // "Show password": off each time the box opens; ticked, the boxes show what's typed.
+    static CheckBox AddShow(Form d, int y, params TextBox[] fields)
+    {
+        var c = new CheckBox();
+        c.Name = "show";
+        c.Text = "Show password";
+        c.AutoSize = true;
+        c.ForeColor = Ink;
+        c.BackColor = Bg;
+        c.Location = new Point(22, y);
+        c.CheckedChanged += delegate
+        {
+            foreach (TextBox f in fields) if (f != null) f.UseSystemPasswordChar = !c.Checked;
+        };
+        d.Controls.Add(c);
+        return c;
+    }
+
     static Button AddButton(Form d, string text, int x, bool main)
     {
         var b = new Button();
@@ -265,14 +300,15 @@ static class OwnerPin
     internal static Form BuildSet(Form owner)
     {
         bool has = HasPin();
-        int top = 108;
-        Form d = NewBox(owner, new Size(484, (has ? 430 : 376)));
-        AddText(d, OwnerPinText.Why, 54, 52, Ink);
+        int top = 112;   // just below the three lines of OwnerPinText.Why
+        Form d = NewBox(owner, new Size(484, (has ? 408 : 354)));
+        AddText(d, OwnerPinText.Why, 50, 58, Ink);
         TextBox cur = null;
         if (has) { cur = AddPinField(d, "Current PIN", top); cur.Name = "current"; top += 54; }
         TextBox n1 = AddPinField(d, "New PIN", top); n1.Name = "new";
         TextBox n2 = AddPinField(d, "Type it again", top + 54); n2.Name = "again";
-        Label note = AddText(d, OwnerPinText.Forgot, top + 112, 40, Dim);
+        AddShow(d, top + 110, cur, n1, n2);
+        Label note = AddText(d, OwnerPinText.Forgot, top + 138, 40, Dim);
         note.Name = "note";
         Button save = AddButton(d, "Save", 22, true);
         Button cancel = AddButton(d, "Cancel", 182, false);

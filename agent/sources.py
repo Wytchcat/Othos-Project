@@ -1,6 +1,6 @@
 """Free sources Othos tries before Tavily (Nov 10, 2026).
 
-the user's plan (Documents\\Othos_future\\research sources plan.md): search credits
+The user's plan (Documents\\Othos_future\\research sources plan.md): search credits
 are limited, so free APIs and feeds come first and Tavily only when they have
 nothing. Brave Search (below) sits between them and Tavily.
 
@@ -27,6 +27,7 @@ from email.utils import format_datetime, parsedate_to_datetime
 import httpx
 
 import personal  # the user's town, feeds and contact link: personal.json
+from othos_common import write_atomic
 
 log = logging.getLogger("othos.sources")
 
@@ -468,7 +469,7 @@ async def twitch_channel_stats(ch: dict) -> dict:
 
 
 # ---------------------------------------------------------------- The Guardian / NYT
-# the user's keys (Nov 10): GUARDIAN_API_KEY (search, full text, ~500 calls/day) and
+# The user's keys (Nov 10): GUARDIAN_API_KEY (search, full text, ~500 calls/day) and
 # NYT_API_KEY (Top Stories, Most Popular, Books; ~500 calls/day, a few seconds apart).
 def _rfc(iso: str) -> str:
     d = _when(iso)
@@ -912,11 +913,7 @@ def _brave_state() -> dict:
 def _brave_save(s: dict) -> None:
     try:
         import json
-        os.makedirs(os.path.dirname(BRAVE_USAGE), exist_ok=True)
-        tmp = BRAVE_USAGE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(s, f)
-        os.replace(tmp, BRAVE_USAGE)
+        write_atomic(BRAVE_USAGE, json.dumps(s))
     except Exception as e:
         log.info("brave usage not saved: %s", e)
 

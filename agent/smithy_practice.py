@@ -1,5 +1,5 @@
 """The Smithy's practice check: a small sample request replayed through its own checklist steps with saved model
-replies, no model and no tokens (Nov 19, colibri idea; the first piece of "the doctor").
+replies, no model and no tokens (the first piece of "the doctor").
 
 It checks what has gone wrong in real runs, in seconds:
 - every lettered check (and every item) is asked for, so each can be read back;
@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import sys
 
-import smithy_jobs
+import smithy_verify
 import worker_cloud
 
 MAX_STEP_TOKENS = 30_000             # Cerebras takes 30,000 new tokens a minute
@@ -62,7 +62,7 @@ def practice() -> list[str]:
     results = {}
     for form, reply in saved.items():
         model = _Replay([reply])
-        got = smithy_jobs._checklist(model, {"request": "Sample request"}, "", _PLAN, written, dict(_ITEMS), 20000)
+        got = smithy_verify._checklist(model, {"request": "Sample request"}, "", _PLAN, written, dict(_ITEMS), 20000)
         results[form] = got[1][0] if 1 in got else "none"
         if not model.steps:
             bad.append(f"{form}: the checklist asked nothing")
@@ -85,7 +85,7 @@ def practice() -> list[str]:
     quote = "`assert find_terms('a B') == ['B']`"
     gone = "1: DONE - lesson.py: `a line that is not in the file`"
     fake = _Replay([gone + "\n1a: DONE - test_lesson.py: " + quote + "\n1b: DONE - test_lesson.py: " + quote])
-    got = smithy_jobs._checklist(fake, {"request": "Sample request"}, "", _PLAN, written, dict(_ITEMS), 20000)
+    got = smithy_verify._checklist(fake, {"request": "Sample request"}, "", _PLAN, written, dict(_ITEMS), 20000)
     if got.get(1, ("",))[0] != "MISSING":
         bad.append("a DONE with a made-up quote wasn't counted as MISSING")
     return bad

@@ -22,12 +22,35 @@ namespace OthosInstaller
         public static readonly Color Background = Color.FromArgb(2, 7, 5);
         public static readonly Color Panel = Color.FromArgb(5, 12, 8);
         public static readonly Color Text = Color.FromArgb(200, 230, 210);
+        public static readonly Color TextOff = Color.FromArgb(122, 138, 128);     // a button that is off
         public static readonly Color Heading = Color.FromArgb(61, 220, 132);
         public static readonly Color Success = Color.FromArgb(61, 220, 132);
         public static readonly Color Warning = Color.FromArgb(231, 195, 104);
         public static readonly Color ButtonBack = Color.FromArgb(14, 16, 25);
         public static readonly Color ButtonBorder = Color.FromArgb(64, 53, 105);
         public static readonly Color ButtonHover = Color.FromArgb(25, 24, 43);
+    }
+
+    // The Othos logo for every window (build-installer.ps1 puts icons\othos-tray.ico in the exe); null when it was built
+    // without it, and Windows shows its own icon then.
+    internal static class Logo
+    {
+        private static Icon icon;
+        private static bool tried;
+        public static Icon Get()
+        {
+            if (!tried)
+            {
+                tried = true;
+                try
+                {
+                    using (Stream s = typeof(Logo).Assembly.GetManifestResourceStream("othos.ico")) { if (s != null) icon = new Icon(s); }
+                }
+                catch { }
+            }
+            return icon;
+        }
+        public static void On(Form f) { Icon i = Get(); if (i != null) f.Icon = i; }
     }
 
     // ------------------------------------------------------------------------
@@ -95,10 +118,7 @@ f.MinimumSize = new Size(300, 200);
                 f.CancelButton = btnOk;
             }
 
-            if (owner != null && owner is Form)
-{
-    f.Icon = ((Form)owner).Icon;
-}
+            Logo.On(f);
 int btnRight = (btnCancel != null ? btnCancel.Right : btnOk.Right);
 f.ClientSize = new Size(Math.Max(lbl.Right, btnRight) + 20, btnOk.Bottom + 20);
 btnOk.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
@@ -154,6 +174,7 @@ DialogResult dr = f.ShowDialog(owner);
         public StopBox(string message)
         {
             this.Text = "Setup STOP";
+            Logo.On(this);
             this.FormBorderStyle = FormBorderStyle.Sizable;
             this.StartPosition = FormStartPosition.CenterParent;
             this.BackColor = OthosColors.Background;
@@ -441,6 +462,14 @@ DialogResult dr = f.ShowDialog(owner);
             b.FlatAppearance.MouseOverBackColor = OthosColors.ButtonHover;
             b.AutoSize = true;
             b.MinimumSize = new Size(100, 30);
+            b.Paint += delegate(object s, PaintEventArgs ev)
+            {
+                if (b.Enabled) return;      // Windows draws an off button's text almost black, unreadable here
+                Rectangle inside = Rectangle.Inflate(b.ClientRectangle, -2, -2);
+                using (SolidBrush back = new SolidBrush(OthosColors.ButtonBack)) { ev.Graphics.FillRectangle(back, inside); }
+                TextRenderer.DrawText(ev.Graphics, b.Text, b.Font, b.ClientRectangle, OthosColors.TextOff,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            };
             return b;
         }
 
@@ -458,10 +487,34 @@ DialogResult dr = f.ShowDialog(owner);
             return r;
         }
 
+        // How tall `text` is when it's `width` wide, with a little room under it. Measured with the kind of box that shows
+        // it (TextRenderer measures it taller than that box draws it).
+        internal static int TextHeight(string text, Font font, int width)
+        {
+            using (RichTextBox r = MakeText(text))
+            {
+                r.Font = font;
+                r.Size = new Size(width, 2000);
+                IntPtr made = r.Handle;         // made now, so it can be measured
+                return r.GetPositionFromCharIndex(r.TextLength).Y + font.Height + 8;
+            }
+        }
+
+        // A question page opens just tall enough for its text at its smallest width: no empty band, and it never cuts
+        // the text off. Called before the controls are added (Anchor remembers each one's distance to the edges).
+        internal const int PageWidth = 620, PageMinWidth = 600;
+        internal static int PageTextWidth(Form f) { return PageMinWidth - (f.Size.Width - f.ClientSize.Width) - 40; }
+        internal static void FitPage(Form f, int clientHeight)
+        {
+            f.ClientSize = new Size(PageWidth, clientHeight);
+            f.MinimumSize = new Size(PageMinWidth, f.Size.Height);
+        }
+
         internal static void Theme(Form f, string title, Size size, Size min)
         {
             f.HandleCreated += delegate(object s, EventArgs ev) { try { int use = 1; OthosSetup.DwmSetWindowAttribute(f.Handle, 20, ref use, 4); } catch { } };
             f.Text = title;
+            Logo.On(f);
             f.FormBorderStyle = FormBorderStyle.Sizable;
             f.MinimumSize = min;
             f.ClientSize = size;
@@ -487,7 +540,10 @@ DialogResult dr = f.ShowDialog(owner);
         // connectScript: Othos's Connect Google window, or null when it isn't there (Connect stays off)
         public GooglePromptForm(string connectScript)
         {
-            GooglePrompt.Theme(this, "Othos Setup", new Size(620, 400), new Size(460, 340));
+            GooglePrompt.Theme(this, "Othos Setup", new Size(GooglePrompt.PageWidth, 300), new Size(GooglePrompt.PageMinWidth, 200));
+            string text = GooglePrompt.Intro + "\n\n" + GooglePrompt.Summary;
+            int under = connectScript == null ? 130 : 100;   // the hint's line is there only while Connect is off
+            GooglePrompt.FitPage(this, 54 + GooglePrompt.TextHeight(text, this.Font, GooglePrompt.PageTextWidth(this)) + under);
 
             Label head = new Label();
             head.Text = GooglePrompt.Title;
@@ -497,9 +553,9 @@ DialogResult dr = f.ShowDialog(owner);
             head.Location = new Point(20, 16);
             this.Controls.Add(head);
 
-            RichTextBox body = GooglePrompt.MakeText(GooglePrompt.Intro + "\n\n" + GooglePrompt.Summary);
-            body.Location = new Point(20, 60);
-            body.Size = new Size(this.ClientSize.Width - 40, this.ClientSize.Height - 60 - 130);
+            RichTextBox body = GooglePrompt.MakeText(text);
+            body.Location = new Point(20, 54);
+            body.Size = new Size(this.ClientSize.Width - 40, this.ClientSize.Height - 54 - under);
             body.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             this.Controls.Add(body);
 
@@ -582,6 +638,290 @@ DialogResult dr = f.ShowDialog(owner);
             this.Shown += delegate(object s, EventArgs ev) { back.Focus(); };
         }
     }
+    // ------------------------------------------------------------------------
+    // "Set an owner PIN? (optional)" – one question after the Google page.
+    // The PIN is saved by Othos's own agent\ownerpin.py (the one place that stores it): it is written to that
+    // program's standard input, never given as an argument, never written to a file, a log or the answer record.
+    // Records only {"answer", "dont_ask_again", "asked_on"} to agent\state\owner-pin-prompt.json. No network.
+    // ------------------------------------------------------------------------
+    internal static class PinPrompt
+    {
+        public const string Title = "Set an owner PIN? (optional, recommended if others use this computer)";
+
+        internal static int TimeoutMs = 30000;     // a test makes it short
+
+        public const string Intro =
+            "Othos can't tell voices apart, so anyone in the room could tell it to start a task or switch to code chat. " +
+            "With an owner PIN, those things need the PIN, typed here on the computer and never said out loud. " +
+            "Use 4 to 12 digits, or a passphrase of 6 or more characters (no space at the start or end). " +
+            "You can change it later in the Othos window (Set owner PIN).";
+
+        // Same rule as ownerpin.valid_pin (a test keeps the two the same); ownerpin.py stays the judge.
+        public static bool ValidPin(string pin)
+        {
+            if (string.IsNullOrEmpty(pin) || pin != pin.Trim()) return false;
+            bool digits = true;
+            foreach (char c in pin) { if (c < '0' || c > '9') { digits = false; break; } }
+            if (digits) return pin.Length >= 4 && pin.Length <= 12;
+            if (pin.Length < 6) return false;
+            foreach (char c in pin) { if (char.IsControl(c)) return false; }
+            return true;
+        }
+
+        public static string RecordPath(string othosFolder)
+        {
+            return Path.Combine(Path.Combine(Path.Combine(othosFolder, "agent"), "state"), "owner-pin-prompt.json");
+        }
+
+        public static string PinFilePath(string othosFolder)
+        {
+            return Path.Combine(Path.Combine(Path.Combine(othosFolder, "agent"), "state"), "owner-pin.json");
+        }
+
+        public static string ScriptPath(string othosFolder)
+        {
+            return Path.Combine(Path.Combine(othosFolder, "agent"), "ownerpin.py");
+        }
+
+        public static string PythonPath(string othosFolder)
+        {
+            return Path.Combine(Path.Combine(Path.Combine(Path.Combine(othosFolder, "agent"), ".venv"), "Scripts"), "python.exe");
+        }
+
+        // Ask unless a PIN already exists (only the file's presence is checked, never read) or an earlier answer
+        // says not to.
+        public static bool ShouldAsk(string othosFolder)
+        {
+            try
+            {
+                if (File.Exists(PinFilePath(othosFolder))) return false;
+                string path = RecordPath(othosFolder);
+                if (!File.Exists(path)) return true;
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                if (Regex.IsMatch(json, "\"dont_ask_again\"\\s*:\\s*true")) return false;
+                return true;
+            }
+            catch { return true; }
+        }
+
+        public static string RecordJson(string answer, bool dontAskAgain, DateTime when)
+        {
+            return "{\"answer\": \"" + answer + "\", \"dont_ask_again\": " + (dontAskAgain ? "true" : "false") +
+                   ", \"asked_on\": \"" + when.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + "\"}\n";
+        }
+
+        public static bool Available(string othosFolder)
+        {
+            try { return File.Exists(ScriptPath(othosFolder)) && File.Exists(PythonPath(othosFolder)); }
+            catch { return false; }
+        }
+
+        // The arguments never hold the PIN.
+        public static string Arguments(string script)
+        {
+            return "\"" + script + "\" set";
+        }
+
+        // Runs ownerpin.py set, writing the PIN and one line break to its standard input. Returns null on success,
+        // otherwise a plain-words reason (never containing the PIN). The PIN goes as UTF-8 bytes whatever the PC's
+        // own encoding is, and "utf-8-sig" makes Python drop the marker (BOM) that Windows puts in front of it when
+        // the console is UTF-8; without both, the PIN that arrives isn't the one typed.
+        public static string SavePin(string othosFolder, string pin)
+        {
+            try
+            {
+                if (File.Exists(PinFilePath(othosFolder)))
+                    return "An owner PIN is already set, so it wasn't changed.";
+                if (!Available(othosFolder))
+                    return "Othos's PIN program isn't there yet (the install may not have finished), so no PIN was set.";
+                string script = ScriptPath(othosFolder);
+                ProcessStartInfo psi = new ProcessStartInfo(PythonPath(othosFolder), Arguments(script));
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardInput = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.WorkingDirectory = Path.GetDirectoryName(script);
+                psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8-sig";
+                using (Process p = Process.Start(psi))
+                {
+                    p.BeginOutputReadLine();    // emptied and thrown away, so the wait below is the only wait
+                    p.BeginErrorReadLine();
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(pin + "\n");
+                    p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                    p.StandardInput.BaseStream.Flush();
+                    Array.Clear(bytes, 0, bytes.Length);
+                    p.StandardInput.Close();
+                    if (!p.WaitForExit(TimeoutMs)) { try { p.Kill(); } catch { } return "Saving the PIN took too long, so it may not be set."; }
+                    if (p.ExitCode != 0) return "Othos couldn't save that PIN, so no PIN was set.";
+                }
+                return null;
+            }
+            catch { return "Othos couldn't save that PIN, so no PIN was set."; }
+        }
+
+        // Shows the page if it should, saves the PIN when asked, records the answer. Never throws: a failure
+        // here never blocks finishing the installer.
+        public static void AskAndRecord(IWin32Window owner, string othosFolder)
+        {
+            try
+            {
+                if (!ShouldAsk(othosFolder)) return;
+                string answer;
+                bool dontAsk;
+                using (PinPromptForm f = new PinPromptForm(othosFolder))
+                {
+                    f.ShowDialog(owner);
+                    answer = f.Answer;
+                    dontAsk = f.DontAskAgain;
+                }
+                string path = RecordPath(othosFolder);
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, RecordJson(answer, dontAsk, DateTime.Now), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+    }
+
+    // The question. Not now is the default (Enter); Escape, X and Alt+F4 mean Not now.
+    internal class PinPromptForm : Form
+    {
+        private CheckBox chkDontAsk;
+        private TextBox txtPin;
+        private TextBox txtAgain;
+        private bool wasSet = false;
+        private string folder;
+
+        public PinPromptForm(string othosFolder)
+        {
+            folder = othosFolder;
+            GooglePrompt.Theme(this, "Othos Setup", new Size(GooglePrompt.PageWidth, 300), new Size(GooglePrompt.PageMinWidth, 200));
+            Font headFont = new Font("Segoe UI Semibold", 12, FontStyle.Regular);
+            int headHeight = TextRenderer.MeasureText(PinPrompt.Title, headFont, new Size(GooglePrompt.PageTextWidth(this), 0), TextFormatFlags.WordBreak).Height;
+            int top = 16 + headHeight + 8;
+            GooglePrompt.FitPage(this, top + GooglePrompt.TextHeight(PinPrompt.Intro, this.Font, GooglePrompt.PageTextWidth(this)) + 200);
+
+            Label head = new Label();
+            head.Text = PinPrompt.Title;
+            head.AutoSize = false;
+            head.ForeColor = OthosColors.Heading;
+            head.Font = headFont;
+            head.Location = new Point(20, 16);
+            head.Size = new Size(this.ClientSize.Width - 40, headHeight);
+            head.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            this.Controls.Add(head);
+
+            RichTextBox body = GooglePrompt.MakeText(PinPrompt.Intro);
+            body.Location = new Point(20, top);
+            body.Size = new Size(this.ClientSize.Width - 40, this.ClientSize.Height - top - 200);
+            body.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            this.Controls.Add(body);
+
+            Label l1 = MakeLabel("PIN:", this.ClientSize.Height - 190);
+            this.Controls.Add(l1);
+            txtPin = MakeBox(this.ClientSize.Height - 192);
+            this.Controls.Add(txtPin);
+            Label l2 = MakeLabel("Type it again:", this.ClientSize.Height - 155);
+            this.Controls.Add(l2);
+            txtAgain = MakeBox(this.ClientSize.Height - 157);
+            this.Controls.Add(txtAgain);
+
+            CheckBox chkShow = new CheckBox();          // off each time the page opens
+            chkShow.Text = "Show password";
+            chkShow.AutoSize = true;
+            chkShow.ForeColor = OthosColors.Text;
+            chkShow.BackColor = OthosColors.Background;
+            chkShow.Location = new Point(160, this.ClientSize.Height - 126);
+            chkShow.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            chkShow.CheckedChanged += delegate(object s, EventArgs ev)
+            {
+                txtPin.UseSystemPasswordChar = !chkShow.Checked;
+                txtAgain.UseSystemPasswordChar = !chkShow.Checked;
+            };
+            this.Controls.Add(chkShow);
+
+            chkDontAsk = new CheckBox();
+            chkDontAsk.Text = "Don't ask me again";
+            chkDontAsk.AutoSize = true;
+            chkDontAsk.ForeColor = OthosColors.Text;
+            chkDontAsk.BackColor = OthosColors.Background;
+            chkDontAsk.Location = new Point(20, this.ClientSize.Height - 92);
+            chkDontAsk.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            this.Controls.Add(chkDontAsk);
+
+            Button btnNotNow = GooglePrompt.MakeButton("Not now");
+            btnNotNow.DialogResult = DialogResult.Cancel;
+            btnNotNow.Location = new Point(20, this.ClientSize.Height - 50);
+            btnNotNow.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            this.Controls.Add(btnNotNow);
+
+            Button btnSet = GooglePrompt.MakeButton("Set PIN");
+            btnSet.Location = new Point(this.ClientSize.Width - 120, this.ClientSize.Height - 50);
+            btnSet.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
+            btnSet.Click += delegate(object s, EventArgs ev) { TrySet(); };
+            this.Controls.Add(btnSet);
+
+            this.AcceptButton = btnNotNow;              // Enter presses only the default button
+            this.CancelButton = btnNotNow;              // Escape means Not now
+            this.Shown += delegate(object s, EventArgs ev) { btnNotNow.Focus(); };
+        }
+
+        private Label MakeLabel(string text, int top)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.AutoSize = true;
+            l.ForeColor = OthosColors.Text;
+            l.Location = new Point(20, top);
+            l.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+            return l;
+        }
+
+        private TextBox MakeBox(int top)
+        {
+            TextBox t = new TextBox();
+            t.UseSystemPasswordChar = true;
+            t.BackColor = OthosColors.Panel;
+            t.ForeColor = OthosColors.Text;
+            t.BorderStyle = BorderStyle.FixedSingle;
+            t.Location = new Point(160, top);
+            t.Size = new Size(this.ClientSize.Width - 180, 26);
+            t.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            return t;
+        }
+
+        private void TrySet()
+        {
+            string pin = txtPin.Text;
+            string again = txtAgain.Text;
+            if (pin != again)
+            {
+                ThemedBox.Show(this, "The two boxes don't match. Type the same PIN in both.", "Othos Setup", false);
+                return;
+            }
+            if (!PinPrompt.ValidPin(pin))
+            {
+                ThemedBox.Show(this, "That PIN isn't allowed. Use 4 to 12 digits, or a passphrase of 6 or more characters, with no space at the start or end.", "Othos Setup", false);
+                return;
+            }
+            string problem = PinPrompt.SavePin(folder, pin);
+            txtPin.Text = "";
+            txtAgain.Text = "";
+            pin = null; again = null;
+            if (problem != null)
+            {
+                ThemedBox.Show(this, problem + " Setup can still finish; you can set it later in the Othos window.", "Othos Setup", false);
+                return;
+            }
+            wasSet = true;
+            ThemedBox.Show(this, "Owner PIN set. You can change it later in the Othos window (Set owner PIN).", "Othos Setup", false);
+            this.DialogResult = DialogResult.OK;
+        }
+
+        public string Answer { get { return wasSet ? "set" : "not_now"; } }
+        public bool DontAskAgain { get { return chkDontAsk.Checked; } }
+    }
+
 
     // ------------------------------------------------------------------------
     // Main installer form (wizard style)
@@ -655,6 +995,7 @@ protected override void OnHandleCreated(EventArgs e)
         public OthosSetup()
         {
             this.Text = "Othos Setup";
+            Logo.On(this);
             this.FormBorderStyle = FormBorderStyle.Sizable;
 this.MaximizeBox = true;
 this.MinimumSize = new Size(600, 450);
@@ -851,27 +1192,31 @@ panelRun.AutoScroll = true;
             lvSteps.BackColor = OthosColors.Panel;
             lvSteps.ForeColor = OthosColors.Text;
             lvSteps.BorderStyle = BorderStyle.FixedSingle;
-            lvSteps.Size = new Size(750, 238);
+            lvSteps.Size = new Size(750, 200);
 lvSteps.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             lvSteps.Location = new Point(20, 55);
 lvSteps.Columns.Add("Step", 400);
 lvSteps.Columns.Add("Status", 100);
             lvSteps.DrawColumnHeader += LvSteps_DrawColumnHeader;
 lvSteps.Resize += LvSteps_Resize;
-            lvSteps.DrawItem += delegate(object s, DrawListViewItemEventArgs ev) { ev.DrawDefault = true; };
-            lvSteps.DrawSubItem += delegate(object s, DrawListViewSubItemEventArgs ev) { ev.DrawDefault = true; };
+            lvSteps.DrawSubItem += LvSteps_DrawSubItem;
             panelRun.Controls.Add(lvSteps);
 
             rtbOutput = new RichTextBox();
             rtbOutput.ReadOnly = true;
             rtbOutput.BackColor = OthosColors.Panel;
             rtbOutput.ForeColor = OthosColors.Text;
-            rtbOutput.BorderStyle = BorderStyle.FixedSingle;
-rtbOutput.Size = new Size(750, this.ClientSize.Height - 278 - 70);
-rtbOutput.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-rtbOutput.Location = new Point(20, 278);
+            rtbOutput.BorderStyle = BorderStyle.None;       // its own edge is drawn raised, white on two sides
+rtbOutput.Dock = DockStyle.Fill;
+Panel logFrame = new Panel();
+logFrame.BackColor = SystemColors.WindowFrame;              // the same edge as the steps list's
+logFrame.Padding = new Padding(1);
+logFrame.Size = new Size(750, this.ClientSize.Height - 265 - 70);   // 265: ten pixels under the steps list
+logFrame.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+logFrame.Location = new Point(20, 265);
 rtbOutput.HandleCreated += delegate(object s, EventArgs ev) { try { SetWindowTheme(rtbOutput.Handle, "DarkMode_Explorer", null); } catch { } };
-            panelRun.Controls.Add(rtbOutput);
+            logFrame.Controls.Add(rtbOutput);
+            panelRun.Controls.Add(logFrame);
 
             btnCancelRun = new Button();
             btnCancelRun.Text = "Cancel";
@@ -1144,6 +1489,17 @@ private void LvSteps_Resize(object sender, EventArgs e)
         lvSteps.Columns[0].Width = (int)(total * 0.7);
         lvSteps.Columns[1].Width = -2;
     }
+}
+// Drawn here, not by Windows: its own drawing turned a step white when it was pointed at.
+private void LvSteps_DrawSubItem(object sender, DrawListViewSubItemEventArgs e)
+{
+    Rectangle r = e.Bounds;
+    if (e.ColumnIndex == 0) r.Width = lvSteps.Columns[0].Width;     // the first one's bounds are the whole row
+    using (SolidBrush back = new SolidBrush(OthosColors.Panel)) { e.Graphics.FillRectangle(back, r); }
+    r.X += 4;
+    r.Width -= 4;
+    TextRenderer.DrawText(e.Graphics, e.SubItem.Text, lvSteps.Font, r, e.SubItem.ForeColor,
+        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 }
 private void LvSteps_DrawColumnHeader(object sender, DrawListViewColumnHeaderEventArgs e)
 {
@@ -1507,7 +1863,8 @@ private void LvSteps_DrawColumnHeader(object sender, DrawListViewColumnHeaderEve
                 if (assistantName != "Othos") WriteAssistantName();
                 UpdateStepStatus(doneIdx, "OK", true);
                 GooglePrompt.AskAndRecord(this, targetFolder);   // optional; never blocks finishing
-        ThemedBox.Show(this, "Setup is done. Fill in these three files in the agent folder: .env (your keys), personal.json (your name and town) and profile.md. They open in your editor if one was found. Then start Othos with start-othos.bat.", "Done", false);
+                PinPrompt.AskAndRecord(this, targetFolder);      // optional; never blocks finishing
+        ThemedBox.Show(this, "Setup is done. Fill in these three files in the agent folder: .env (your keys), personal.json (your name and town) and profile.md. They open in your editor if one was found. Then start Othos with start-othos.bat. You can set an owner PIN any time in the Othos window.", "Done", false);
                 return;
             }
 

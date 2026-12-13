@@ -70,7 +70,11 @@ def ollama_gguf(model: str = "llama3.2:3b", models_dir: Path | None = None) -> P
     base = models_dir or Path(os.getenv("OLLAMA_MODELS") or Path.home() / ".ollama" / "models")
     name, _, tag = model.partition(":")
     ns, _, short = name.rpartition("/")
-    manifest = base / "manifests" / "registry.ollama.ai" / (ns or "library") / short / (tag or "latest")
+    if "." in ns.split("/")[0]:
+        # pulled from another site: "hf.co/ibm-granite/granite-4.2-3b-GGUF:Q4_K_M" (Granite, Nov 27)
+        manifest = base / "manifests" / ns / short / (tag or "latest")
+    else:
+        manifest = base / "manifests" / "registry.ollama.ai" / (ns or "library") / short / (tag or "latest")
     try:
         layers = json.loads(manifest.read_text(encoding="utf-8"))["layers"]
     except (OSError, ValueError, KeyError):
@@ -93,11 +97,32 @@ def threads(setting: int = 0) -> int:
     return max(2, cores - 2)
 
 
-def command(exe: Path, gguf: Path, s: dict) -> list[str]:
+def model_flags(model: str = "llama3.2:3b") -> list[str]:
+    """The prompt layout for the voice model. Llama 3.2: our own (the top never changes). Others use the layout in their
+    own file (tools then sit at the top, so a turn that hands tools re-reads the call; since Nov 26 that's 2 turns in
+    646). Granite: thinking off, any thinking kept out of the reply (the Nov 23 trial's settings; the user, Nov 27:
+    "Let's try Granite")."""
+    m = (model or "").lower()
+    if m.startswith("llama3.2"):
+        return ["--chat-template-file", str(TEMPLATE)]
+    if "granite" in m:
+        return ["--reasoning", "off", "--reasoning-format", "deepseek"]
+    return []
+
+
+def slot_file(model: str = "llama3.2:3b") -> str:
+    """The call's saved instructions, one file per model: one model's working numbers mean nothing to another."""
+    m = (model or "llama3.2:3b").lower()
+    if m in ("llama3.2:3b", "llama3.2"):
+        return SLOT_FILE
+    return "othos-call-" + "".join(c if c.isalnum() else "-" for c in m).strip("-")[:60] + ".bin"
+
+
+def command(exe: Path, gguf: Path, s: dict, model: str = "llama3.2:3b") -> list[str]:
     slots = 2
     return [str(exe), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(s["port"]),
             "-c", str(s["context_per_slot"] * slots), "--parallel", str(slots), "-t", str(threads(s["threads"])),
-            "--jinja", "--chat-template-file", str(TEMPLATE),
+            "--jinja", *model_flags(model),
             "--cache-reuse", "256",                       # after a mid-call change, re-read only what changed
             "-b", str(s.get("batch", 128)), "-ub", str(s.get("batch", 128)),   # a cancelled turn lets go within a step
             "--slot-save-path", str(SLOT_DIR),
@@ -199,7 +224,7 @@ def start(model: str = "llama3.2:3b", wait: float = 90.0) -> bool:
             logs = HERE / "logs"
             logs.mkdir(exist_ok=True)
             with open(logs / "llama-server.log", "ab") as out:
-                subprocess.Popen(command(exe, gguf, s), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                subprocess.Popen(command(exe, gguf, s, model), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=str(exe.parent))
             log.info("llama-server starting on port %d with %d threads", s["port"], threads(s["threads"]))
     if _wait_ready(wait):
@@ -249,18 +274,19 @@ async def warm(instructions: str, client: httpx.AsyncClient | None = None) -> No
     base = root()
     c = client or _http()
     t = time.monotonic()
+    slot = slot_file(os.getenv("OLLAMA_MODEL", "llama3.2:3b"))
     try:
         # the server answers 503 while it loads the model (Nov 19: a warm-up sent then read nothing, said "ready in
         # 0.5 s", and saved an empty slot): wait for it, and count only answers that are 200
         if not await wait_ready(client=c):
             log.info("llama-server warm-up skipped: the server never answered")
             return
-        r = await c.post(f"{base}/slots/{CALL_SLOT}?action=restore", json={"filename": SLOT_FILE}, timeout=20)
+        r = await c.post(f"{base}/slots/{CALL_SLOT}?action=restore", json={"filename": slot}, timeout=20)
         restored = r.status_code == 200
         (await c.post(f"{base}/v1/chat/completions", timeout=120, json={
             "messages": [{"role": "system", "content": instructions}], "max_tokens": 1, "temperature": 0,
             **request_extras()})).raise_for_status()
-        (await c.post(f"{base}/slots/{CALL_SLOT}?action=save", json={"filename": SLOT_FILE}, timeout=20)).raise_for_status()
+        (await c.post(f"{base}/slots/{CALL_SLOT}?action=save", json={"filename": slot}, timeout=20)).raise_for_status()
         log.info("llama-server: instructions ready in %.1f s (%s)", time.monotonic() - t,
                  "kept from the last call" if restored else "read fresh")
     except Exception as e:

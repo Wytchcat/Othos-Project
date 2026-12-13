@@ -26,6 +26,8 @@ import re
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -33,6 +35,7 @@ HERE = Path(__file__).resolve().parent
 LIBRARY = Path(os.getenv("OTHOS_LIBRARY") or HERE / "library")
 MAX_PAGE_CHARS = 2_000_000
 CHUNK_CHARS = 1200
+KINDS = {".txt", ".md", ".pdf"}   # the person's own files the library takes (add_file; the Add documents window)
 _SEG = re.compile(r"[^a-z0-9._-]+")
 _last_sync = 0.0
 
@@ -118,7 +121,7 @@ def add_file(path, source: str, licence: str = "unknown", title: str = "", url: 
     elif ext == ".pdf":
         text, pdf_title = _pdf_text(path)
         title = title or pdf_title
-    else:
+    else:   # not in KINDS
         raise ValueError(f"{ext or 'that'} files aren't supported yet (use .txt, .md or .pdf)")
     if len(text.strip()) < 40:
         raise ValueError(f"{path.name} has no readable text (a scanned PDF would need OCR)")
@@ -141,14 +144,21 @@ def _pdf_text(path: Path) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------- the index
-def _db() -> sqlite3.Connection:
+@contextmanager
+def _db() -> Iterator[sqlite3.Connection]:
+    """The index, open for one with-block: committed (or rolled back on an error) and then closed. A sqlite3
+    connection's own with-block only commits, which left the file locked on Windows after every call."""
     LIBRARY.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(LIBRARY / ".index.sqlite"), timeout=30)
-    db.execute("CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, mtime REAL, size INTEGER)")
-    db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5("
-               "title, text, path UNINDEXED, source UNINDEXED, slug UNINDEXED, url UNINDEXED, fetched UNINDEXED, "
-               "licence UNINDEXED, version UNINDEXED, tokenize='porter unicode61')")
-    return db
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS pages (path TEXT PRIMARY KEY, mtime REAL, size INTEGER)")
+            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5("
+                       "title, text, path UNINDEXED, source UNINDEXED, slug UNINDEXED, url UNINDEXED, fetched UNINDEXED, "
+                       "licence UNINDEXED, version UNINDEXED, tokenize='porter unicode61')")
+            yield db
+    finally:
+        db.close()
 
 
 def _chunks(body: str) -> list[str]:

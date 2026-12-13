@@ -468,7 +468,7 @@ class MainForm : Form
         sub.Text = "Reading this PC's specs (about 10 seconds). Nothing leaves this computer.";
         f.Controls.Add(sub);
 
-        var list = new System.Windows.Forms.Panel();
+        var list = new RowList();
         list.AutoScroll = true;
         list.BackColor = Panel;
         list.BorderStyle = BorderStyle.FixedSingle;
@@ -497,49 +497,7 @@ class MainForm : Form
         close.Click += (s, e) => f.Close();
 
         // rows: {fit, area, text}; fit "" = a plain line (the apply results)
-        string[][] lastRows = null;   // kept so the rows can be laid out again when the window is resized
-        int lastW = 0;
-        Action<string[][]> fill = rows =>
-        {
-            lastRows = rows;
-            lastW = list.Width;
-            list.SuspendLayout();
-            list.Controls.Clear();
-            int y = 10, textW = Math.Max(160, list.Width - 270);
-            foreach (var r in rows)
-            {
-                string fit = r[0], area = r[1], text = r[2];
-                int h = 24;
-                if (fit.Length > 0)
-                {
-                    var tag = new Label();
-                    tag.Text = fit == "fits" ? "Fits" : fit == "tight" ? "Tight" : "Won't fit";
-                    tag.ForeColor = fit == "fits" ? Green : fit == "tight" ? Gold : Red;
-                    tag.BackColor = Bg;
-                    tag.TextAlign = ContentAlignment.MiddleCenter;
-                    tag.Font = new Font("Segoe UI Semibold", 9f);
-                    tag.SetBounds(10, y, 74, 22);
-                    list.Controls.Add(tag);
-                }
-                var a = new Label();
-                a.Text = area;
-                a.ForeColor = Ink;
-                a.Font = new Font("Segoe UI Semibold", 10f);
-                a.SetBounds(fit.Length > 0 ? 94 : 10, y + 1, 130, 22);
-                list.Controls.Add(a);
-                var t = new Label();
-                t.Text = text;
-                t.ForeColor = Ink;
-                t.AutoSize = true;
-                t.MaximumSize = new Size(textW, 0);
-                t.Location = new Point(230, y + 1);
-                list.Controls.Add(t);
-                h = Math.Max(h, t.PreferredHeight);
-                y += h + 10;
-            }
-            list.ResumeLayout();
-        };
-        list.Resize += (s, e) => { if (lastRows != null && list.Width != lastW) fill(lastRows); };
+        Action<string[][]> fill = list.Fill;
         Func<string, string[][]> parse = output =>
         {
             var rows = new System.Collections.Generic.List<string[]>();
@@ -983,6 +941,93 @@ class MainForm : Form
         });
         WindowFit.Apply(f, new Size(600, 400));   // sizable, with a minimum; opens no bigger than the screen's free area
         f.Show();   // not owned: the Othos window minimizes to the taskbar
+    }
+
+    // The rows of "Check my PC". New rows go in with drawing paused, at the same scroll place, and the old ones are freed; a
+    // resize only moves them (Nov 25, as the providers window: the list went blank, jumped to the top and flashed on every
+    // change of width, and the old labels were never freed).
+    internal class RowList : System.Windows.Forms.Panel
+    {
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+        const int WM_SETREDRAW = 0x000B;
+        static readonly Font TagFont = new Font("Segoe UI Semibold", 9f), AreaFont = new Font("Segoe UI Semibold", 10f);
+        readonly System.Collections.Generic.List<Label[]> lines = new System.Collections.Generic.List<Label[]>();   // tag (or null), area, text
+        int placedW = -1;
+
+        public RowList() { DoubleBuffered = true; AutoScroll = true; }
+
+        public void Fill(string[][] rows)
+        {
+            int scrollY = -AutoScrollPosition.Y;
+            bool hold = IsHandleCreated;
+            if (hold) SendMessage(Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            try
+            {
+                SuspendLayout();
+                var old = new Control[Controls.Count];
+                Controls.CopyTo(old, 0);
+                Controls.Clear();
+                foreach (var c in old) c.Dispose();
+                lines.Clear();
+                foreach (var r in rows)
+                {
+                    string fit = r[0];
+                    Label tag = null;
+                    if (fit.Length > 0)
+                    {
+                        tag = new Label();
+                        tag.Text = fit == "fits" ? "Fits" : fit == "tight" ? "Tight" : "Won't fit";
+                        tag.ForeColor = fit == "fits" ? Green : fit == "tight" ? Gold : Red;
+                        tag.BackColor = Bg;
+                        tag.TextAlign = ContentAlignment.MiddleCenter;
+                        tag.Font = TagFont;
+                        Controls.Add(tag);
+                    }
+                    var a = new Label();
+                    a.Text = r[1];
+                    a.ForeColor = Ink;
+                    a.Font = AreaFont;
+                    Controls.Add(a);
+                    var t = new Label();
+                    t.Text = r[2];
+                    t.ForeColor = Ink;
+                    t.AutoSize = true;
+                    Controls.Add(t);
+                    lines.Add(new[] { tag, a, t });
+                }
+                ResumeLayout();
+                Place();
+                AutoScrollPosition = new Point(0, scrollY);      // past the end it stops at the end
+            }
+            finally
+            {
+                if (hold) { SendMessage(Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero); Refresh(); }
+            }
+        }
+
+        // positions from the width there is now; nothing is made or removed
+        void Place()
+        {
+            placedW = Width;
+            int off = AutoScrollPosition.Y, y = 10, textW = Math.Max(160, Width - 270);      // off: 0 or negative, how far it is scrolled
+            SuspendLayout();
+            foreach (var r in lines)
+            {
+                if (r[0] != null) r[0].SetBounds(10, y + off, 74, 22);
+                r[1].SetBounds(r[0] != null ? 94 : 10, y + 1 + off, 130, 22);
+                r[2].MaximumSize = new Size(textW, 0);
+                r[2].Location = new Point(230, y + 1 + off);
+                y += Math.Max(24, r[2].PreferredHeight) + 10;
+            }
+            ResumeLayout(true);
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (lines.Count > 0 && Width != placedW) Place();
+        }
     }
 
     // one row of the models list (see relayout in ShowModels): a group heading, or a tag + text (+ a button)

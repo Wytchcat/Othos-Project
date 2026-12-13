@@ -32,9 +32,14 @@
 <h2>Talking and ending</h2>
 <div class="table-wrap"><table>
   <tr><th>You say</th><th>What happens</th></tr>
-  <tr><td>"Othos, end the call" / "hang up"</td><td>Othos says goodbye and ends the call.</td></tr>
-  <tr><td>"Switch to code chat"</td><td>Opens the typed code chat after Othos finishes speaking.</td></tr>
+  <tr><td>"Othos, end the call" / "hang up" / "Bye."</td><td>Othos says goodbye and ends the call. A goodbye on its own, such as "Bye." or "Night night.", ends it too, even while Othos is speaking or working.</td></tr>
+  <tr><td>"Stop."</td><td>Othos stops what it is saying and says "Okay." This works even in the middle of a long answer.</td></tr>
+  <tr><td>"Switch to code chat"</td><td>Othos asks "Switch to code chat? That ends this call." Say yes to switch to the typed code chat. Anything else keeps the call going.</td></tr>
 </table></div>
+
+<h2>Searching the web</h2>
+<p>Othos searches the web by itself only when you ask it in so many words ("search for ...", "look up ...", "check online ..."), or for weather, news, sports scores and where to buy something near you. For other questions it answers from what it knows, then asks <strong>"Want me to look that up?"</strong>. Say yes, and it searches. Questions about help lines or emergencies are searched straight away, without asking.</p>
+<p>Your name and town are taken out of every search, unless you said them yourself in that same sentence.</p>
 
 <h2>Notes</h2>
 <div class="table-wrap"><table>
@@ -52,7 +57,7 @@
   <tr><td>"PC hardware news" / "tech news" / "design news"</td><td>Free news feeds.</td></tr>
   <tr><td>"What are people reading?" / "bestsellers"</td><td>New York Times lists (needs a free New York Times key in <code>.env</code>).</td></tr>
   <tr><td>"What's the weather like?" / "will it rain tomorrow?"</td><td>Weather for your town.</td></tr>
-  <tr><td>"Search the web for ..."</td><td>Searches the web with Tavily directly.</td></tr>
+  <tr><td>"Search the web for ..."</td><td>Searches the web with Tavily straight away.</td></tr>
   <tr><td>"What's Apple's stock price?"</td><td>A quoted price with its source and time.</td></tr>
 </table></div>
 <p>News and weather use free sources first. Some extras (The Guardian, the New York Times, YouTube, Ravelry, Twitch) need a free key from that service, which you paste into <code>agent\.env</code>. They are all optional. See <a href="advanced.html">Advanced</a>.</p>
@@ -68,6 +73,25 @@
   <tr><th>You say</th><th>What happens</th></tr>
   <tr><td>"Gaming mode on" / "gaming mode off" / "is gaming mode on?"</td><td>Moves Othos out of the way when a game needs your PC's power.</td></tr>
 </table></div>
+
+<h2>Two people in the room (guest mode)</h2>
+<p>If you introduce someone, for example "This is my friend Sam", Othos says hello to them and goes into <strong>guest mode</strong> until you say they have gone ("Sam has left", or "bye, Sam"). In guest mode:</p>
+<ul>
+  <li>Othos answers only when someone says its name, or right after it has asked a question. Other talk in the room gets no reply.</li>
+  <li>It does not save or search your notes.</li>
+  <li>It does not start background tasks or switch to code chat.</li>
+  <li>A goodbye on its own does not end the call. Say "Othos, end the call".</li>
+</ul>
+<p>Guest mode only knows about a guest you introduce, so it is an extra layer of care, not proof of who is speaking. For that, set an owner PIN (below).</p>
+
+<h2>An owner PIN (optional)</h2>
+<p>An owner PIN stops anyone else in the room from starting things by voice. It needs the Othos taskbar app (see <a href="install.html">Install</a>).</p>
+<ol class="steps">
+  <li>In the Othos window, click <strong>Set owner PIN...</strong> and type your new PIN twice. Tick <strong>Show password</strong> if you want to see what you type. (The setup window also offers this once, after it installs.)</li>
+  <li>From then on, starting a Smithy task or another background task by voice, or switching to code chat, needs the PIN. Othos says "That needs the owner's PIN. Type it in the Othos window."</li>
+  <li>A PIN box opens in the Othos window. Type the PIN and press <strong>Allow</strong>, or press <strong>Don't allow</strong>.</li>
+</ol>
+<p>The PIN is always typed, never spoken, so no one can overhear it. After 5 wrong tries, the box waits 15 minutes. If no PIN is set, nothing changes. To change it, click <strong>Set owner PIN...</strong> again: it asks for the current PIN first.</p>
 
 <h2>Asking The Smithy for code</h2>
 <p>See <a href="smithy.html">The Smithy</a> for these: "Ask the Smithy to review ...", "What's the Smithy working on?", "Keep Smithy task 3".</p>

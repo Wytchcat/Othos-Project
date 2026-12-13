@@ -22,7 +22,6 @@ from urllib.parse import quote
 
 import httpx
 
-HERE = Path(__file__).resolve().parent
 MAX_PDF_BYTES = 200 * 1024 * 1024
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 _BUCKET_RX = re.compile(r"^[a-z0-9][a-z0-9.\-]{1,61}[a-z0-9]$")
@@ -58,15 +57,6 @@ class S3Error(RuntimeError):
 
 def _env(name: str) -> str:
     return (os.getenv(name) or "").strip()
-
-
-def load_env() -> None:
-    """Read .env into the environment of this process (values are never shown)."""
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(HERE / ".env", override=False)
-    except ImportError:
-        pass
 
 
 def settings() -> dict:

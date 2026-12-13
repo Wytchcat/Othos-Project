@@ -498,7 +498,7 @@ class Worker:
                        "model should do better. " + summary)
             log.info("task %d: the result mostly repeats the file", row["id"])
         if getattr(backend, "used", None):            # switching: who did the steps (worker_cloud.Chain)
-            model = "providers used: " + ", then ".join(backend.used)
+            model = providers_line(backend.used)
         spent = worker_cloud.task_tokens(task_key)
         spent_note = f", {spent:,} cloud tokens" if spent else ""   # the whole task (max_tokens_per_task)
         q.results_dir.mkdir(parents=True, exist_ok=True)
@@ -624,11 +624,34 @@ class Worker:
             self.write_status("stopped")
 
 
+def providers_line(used: list[str]) -> str:
+    """"providers used: A, then B" for a task's switches (worker_cloud.Chain.used), each provider named once in the order
+    it was first used, and how many switches when it went back and forth (Nov 26, Smithy task 88: two Cerebras keys
+    taking turns made an 857-character line)."""
+    once = list(dict.fromkeys(used))
+    back = len(used) - len(once)
+    return ("providers used: " + ", then ".join(once)
+            + (f" ({len(used) - 1} switches between them)" if back else ""))
+
+
+def status_report(q) -> dict:
+    """What the `status` command prints. The heartbeat file is the worker's last word, frozen when it isn't running (a
+    hard end never writes "stopped"), so (Dec 6, problem 25: a dead worker read as "idle", a stale review count) the
+    queued and review counts come from the database, and a worker that isn't running says so in "state"."""
+    beat, counts, alive = q.read_status(), q.counts(), q.running()
+    out = {"running": alive, **beat, "queued": counts.get("queued", 0), "review": counts.get("review", 0),
+           "counts": counts}
+    if not alive:
+        out["state"] = f"not running (last heard {beat['updated']})" if beat.get("updated") else "not running"
+    return out
+
+
 # ---------------------------------------------------------------- command line
 def main(profile: Profile, argv: list[str]) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     q, reg = profile.queue, profile.registry
+    worker_cloud.set_worker(q.key)                      # its own max_tokens_per_day count, also with no task running
     if worker_cloud.command(argv, profile.config_path):   # the Providers window's commands
         return
     cmd = argv[1] if len(argv) > 1 else "status"
@@ -683,4 +706,4 @@ def main(profile: Profile, argv: list[str]) -> None:
         q.write_log()
         print(q.log_path)
     else:  # status
-        print(json.dumps({"running": q.running(), **q.read_status(), "counts": q.counts()}, indent=2))
+        print(json.dumps(status_report(q), indent=2))

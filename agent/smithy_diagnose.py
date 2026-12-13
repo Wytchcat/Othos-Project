@@ -1,13 +1,12 @@
-"""The Smithy's self-diagnosis, step 1 (Nov 16, 2026; the user: "Let's build some self diagnosis features into The
-Smithy"). Plain code: no model, no tokens.
+"""The Smithy's self-diagnosis, step 1. Plain code: no model, no tokens.
 
 - A history per task (drafts\\smithy\\NNNNN-history.jsonl), one JSON line per event, kept across runs and restarts
   (the log rotates). Only file and test names, rule codes, counts and short assertion lines go in, through
   redact(): never file contents, prompts or keys.
 - Detectors over it, for the result's "Self-check" section:
-  stuck tests (the same test failing run after run, task 56's README tests failed 5 times), no progress (check
+  stuck tests (the same test failing run after run; task 56), no progress (check
   rounds that leave the same things missing and the same problems), and unchecked rules (a request sentence with
-  "only if", "never", "not"... that no lettered check covers: task 56's "names the version only if the README does").
+  "only if", "never", "not"... that no lettered check covers).
 """
 from __future__ import annotations
 
@@ -32,9 +31,23 @@ def _redact(text: str) -> str:
         return text
 
 
+_TESTS: set[str] = set()
+
+
+def know_tests(names) -> None:
+    """The names of this build's own tests: written in the history as they are, never hidden as a key, so the next task
+    can match a failure with its earlier one (task 83). Only whole texts that are exactly such a name, in plain small
+    letters and no run that could be a key."""
+    _TESTS.clear()
+    _TESTS.update(n for n in names if re.fullmatch(r"test(?:_[a-z0-9]+)+", n)
+                  and all(len(x) <= 20 and not re.search(r"[0-9][a-z]+[0-9]+[a-z]", x) for x in n.split("_")))
+
+
 def _clean(value):
     """Every text in an event hidden (redacted) on its own, and anything UTF-8 can't hold (a lone surrogate from a
     test's output) replaced, so neither can break the line."""
+    if isinstance(value, str) and value in _TESTS:
+        return value
     if isinstance(value, str):
         return _redact(value).encode("utf-8", "replace").decode("utf-8")
     if isinstance(value, dict):
@@ -47,8 +60,7 @@ def _clean(value):
 def record(path: Path | None, kind: str, **fields) -> None:
     """One event to the task's history; never fails the task, and never loses the event without a trace: each text is
     hidden on its own, then the whole line once more; a line that still can't be written goes in short (kind, status,
-    failing tests). The judging and the test locks read these (Nov 22, task 74: three Sandbox runs were never written,
-    the error hidden, so no failing test was judged)."""
+    failing tests). The judging and the test locks read these, so no Sandbox run may go unwritten (task 74)."""
     if path is None:
         return
     event = {"ts": round(time.time(), 1), "kind": kind, **fields}
@@ -56,9 +68,15 @@ def record(path: Path | None, kind: str, **fields) -> None:
         clean = _clean(event)
         text = json.dumps(clean, ensure_ascii=False)
         try:
-            text = json.dumps(json.loads(_redact(text)), ensure_ascii=False)   # a secret split across fields too
-        except ValueError:
-            pass                                                              # hiding broke the line: fields are hidden
+            names = sorted({n for n in _TESTS if f'"{n}"' in text})           # this build's own test names stay
+            for i, n in enumerate(names):
+                text = text.replace(f'"{n}"', f'"~t{i}~"')
+            text = _redact(text)
+            for i, n in enumerate(names):
+                text = text.replace(f'"~t{i}~"', f'"{n}"')
+            text = json.dumps(json.loads(text), ensure_ascii=False)            # a secret split across fields too
+        except ValueError:                                                    # hiding broke the line: fields are hidden
+            text = json.dumps(clean, ensure_ascii=False)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(text + "\n")
     except Exception as e:
@@ -144,8 +162,7 @@ def _signature(e: dict) -> tuple:
 
 def progressed(events: list[dict]) -> bool:
     """Whether this run's last check round put right something the one before found (a missing item or a build
-    problem gone), while something is still left to fix. Nov 18, task 59: each of the 3 rounds fixed what it was
-    given; the last fix brought a one-word error, and the rounds ran out before it was put right."""
+    problem gone), while something is still left to fix (task 59)."""
     run = []
     for e in events:
         if e.get("kind") == "run":
@@ -167,8 +184,7 @@ STALL_ROUNDS = 4         # Sandbox runs in a row that don't beat the best one (s
 
 def rounds_without_gain(events: list[dict]) -> int:
     """How many Sandbox runs in a row haven't beaten the best one, over every run of the task since the last
-    "continue --force" (a "forced" line). Nov 20, task 68: 22, 22, 23, 22, 23, 23 failing over 6 runs; the judges
-    named the cause each time, but no fix reached it, and every run spent tokens on the same tests."""
+    "continue --force" (a "forced" line), so runs that spend tokens on the same tests are seen (task 68)."""
     start = max((i for i, e in enumerate(events) if e.get("kind") == "forced"), default=-1) + 1
     best, since = None, 0
     for e in events[start:]:
@@ -183,8 +199,7 @@ def rounds_without_gain(events: list[dict]) -> int:
 
 def kept_without_gain(events: list[dict]) -> int:
     """How many fixes were kept since the task last got better: fewer failing tests in a Sandbox run, or fewer
-    missing items plus build problems in a check round. Over the whole task, every run of it (Nov 20, task 67:
-    76 kept fixes over 9 runs and 28.8 hours, and the draft ended no better than its best early round)."""
+    missing items plus build problems in a check round. Over the whole task, every run of it (task 67)."""
     best_tests = best_check = None
     since = 0
     for e in events:
@@ -220,7 +235,10 @@ def no_progress(events: list[dict]) -> int:
 
 
 def _words(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z][a-z0-9_]+", text.lower()) if w not in _STOP and len(w) > 2}
+    """The words that count, a plural read as its singular ("checks" = "check", "lines" = "line"; task 91). "class",
+    "this", "is" stay as they are."""
+    return {w[:-1] if len(w) >= 4 and w.endswith("s") and not w.endswith(("ss", "us", "is")) else w
+            for w in re.findall(r"[a-z][a-z0-9_]+", text.lower()) if w not in _STOP and len(w) > 2}
 
 
 def unchecked_rules(items: dict[int, str], limit: int = 8) -> list[str]:
@@ -231,9 +249,40 @@ def unchecked_rules(items: dict[int, str], limit: int = 8) -> list[str]:
     return out[:limit]
 
 
-def rules_of(text: str, limit: int = 6) -> list[str]:
+# "Two tests that never run": what's wrong with the test run, not a rule of the program a test could check (task 81)
+_RUN_FAULT = re.compile(r"(?i)\btests?\b[^.;]*\b(?:never|don't|doesn't|do not|does not) runs?\s*(?:$|[.;:(,])"
+                        r"|\brunner\b[^.;]*\b(?:never|doesn't|does not) (?:sees?|finds?|runs?) (?:them|it|those|these)\b")
+
+
+# A rule about how the tests themselves are written ("New tests don't reload the program's modules", "It is the only
+# change to test_academy.py, with no commented copy"): no honest test can check it, so it's checked by code (the
+# writer's guard, the one-line lock) and never asked for as a test: such a test searches its own file and can never
+# pass (fix 9k, task 97)
+# (a bare "Tests never run code outside the folder." stays a rule: what tests may do, which a test can show; only the
+# request's new tests, named so, are about how this task's tests are written)
+_TEST_RULE = re.compile(
+    r"(?i)^(?:\*\*)?(?:the\s+|all\s+|every\s+|any\s+)?(?:new|request)\s+tests?\s+"
+    r"(?:don'?t|do\s+not|never|must\s+not|may\s+not|should\s+not|change\s+settings|only)\b"
+    r"|^(?:\*\*)?no\s+(?:new\s+)?test\s+(?:reads?|lists?|writes?|changes?|uses?|calls?|touches?)\b"
+    r"|\b(?:it|this|that)\s+is\s+the\s+only\s+change\s+to\s+`?test_\w+\.py\b"
+    r"|\bno\s+commented\s+copy\b")
+
+
+def is_test_rule(sentence: str) -> bool:
+    """A request rule about how the tests themselves are written (fix 9k), not about the program."""
+    return bool(_TEST_RULE.search(" ".join((sentence or "").split()).strip(" -")))
+
+
+def test_rules_of(text: str, limit: int = 6) -> list[str]:
+    """The rules of one item that are about the tests themselves (fix 9k): the same sentences rules_of reads, kept
+    apart. The report names them; The Smithy's own guards check what they can."""
+    return rules_of(text, limit, tests_only=True)
+
+
+def rules_of(text: str, limit: int = 6, tests_only: bool = False) -> list[str]:
     """One item's rules that none of its lettered checks covers (at most `limit`, 160 characters each); [] when the
-    item has no "Checks:" line. The checklist asks for each to be shown in the code (Nov 16, task 56's review)."""
+    item has no "Checks:" line. The checklist asks for each to be shown in the code (task 56).
+    A rule about the tests themselves (fix 9k) is left out; `tests_only` gives only those instead."""
     try:
         from smithy_jobs import sub_points
     except Exception:
@@ -244,25 +293,46 @@ def rules_of(text: str, limit: int = 6) -> list[str]:
     body = _CHECKS.split(text)[0]
     checks = [_words(v) for v in subs.values()]
     out = []
-    # an item's own Markdown heading names the change, it isn't a rule (Nov 18, task 60: "## 3. Tests for the rules
-    # your Self-check found no lettered test for" became a "rule", and its test checked nothing)
+    # an item's own Markdown heading names the change, it isn't a rule (task 60)
     body = re.sub(r"(?m)^[ \t]*#{1,6}[^\n]*$", "", body)
+    quoted = [set(_QUOTED.findall(v)) for v in subs.values()]
     for s in re.split(r"(?<=[.;])\s+|\n+", body):
         s = " ".join(s.split()).strip(" -")
-        if len(s) < 20 or not _RULE_WORDS.search(s):
+        if len(s) < 20 or not _RULE_WORDS.search(s) or _RUN_FAULT.search(s):
+            continue
+        # not rules (task 90): a lead-in to the rules under it ("The rule ... now held to exactly:") and a
+        # verdict on the tests ("The test is wrong, not the code."), which no test can check
+        if s.endswith(":") or _VERDICT.search(s):
+            continue
+        # a rule whose quoted values a lettered check quotes too is that check's (task 90: "one capital word ("Help")
+        # is not one" is check (a)'s "Help")
+        mine = set(_QUOTED.findall(s))
+        if mine and any(mine <= q for q in quoted):
+            continue
+        if is_test_rule(s) != tests_only:
             continue
         if not any(len(_words(s) & c) >= 2 for c in checks):
             out.append(s[:160])
     return out[:limit]
 
 
+_QUOTED = re.compile(r'["“]([^"“”\n]{1,80})["”]')
+_VERDICT = re.compile(r"(?i)^(?:so\s+)?(?:the|this|that|these|those|its|their)\s+(?:tests?|code)\s+(?:is|are)\s+(?:wrong|right|correct)"
+                      r"(?:,?\s+(?:and\s+)?not\s+the\s+(?:tests?|code))?\s*[.;]?$")
+
+
 def self_check(events: list[dict], items: dict[int, str]) -> list[str]:
     """Plain lines for the result's "Self-check" section; [] when nothing was found."""
     lines = []
+    # tests set aside in the last run are left alone, so nothing is judged or fixed for them (task 83)
+    left, sandboxes = set(), [i for i, e in enumerate(events) if e.get("kind") == "sandbox"]
+    for e in events[sandboxes[-1]:] if sandboxes else []:
+        left |= set(e.get("tests") or []) if e.get("kind") == "set_aside" else set()
     for s in stuck_tests(events):
         lines.append(f"{s['test']} has failed in {s['runs']} test runs in a row"
                      + (f" ({', then '.join(s['asserts'][-4:])})" if s["asserts"] else "")
-                     + ": The Smithy judges it against the request (the test or the code is wrong) and fixes that side.")
+                     + (": it failed before this task, which isn't about it, so it was left as it is." if s["test"] in left else
+                        ": The Smithy judges it against the request (the test or the code is wrong) and fixes that side."))
     n = no_progress(events)
     if n:
         lines.append(f"the last {n + 1} checks found the same changes missing and the same build problems, though "
@@ -271,4 +341,10 @@ def self_check(events: list[dict], items: dict[int, str]) -> list[str]:
     if rules:
         lines.append("these rules in the request aren't covered by any lettered check, so the checklist asks for a "
                      "test that checks each: " + "; ".join(rules))
+    about_tests = [f"{n}: {s}" for n, text in items.items() for s in test_rules_of(text)][:8]
+    if about_tests:
+        lines.append("these rules are about how the tests themselves are written, so no test is asked for them; The "
+                     "Smithy's own guards check what they can (no folder change, no module reload, no clear=True, a "
+                     "setting put back, no test reading its own file, a file held to the one line the request gives): "
+                     + "; ".join(about_tests))
     return lines

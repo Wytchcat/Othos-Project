@@ -41,6 +41,12 @@ All are marked with `Othos` comments in the code.
   `?dots=space`, which shows "O T H O S" instead of upstream's dotted "O.T.H.O.S.". The
   spaces keep the thinking scramble (it churns every character) almost as long as upstream's.
   `?dots=0` shows a plain "OTHOS".
+- **Start-screen still** (`board.html`, `start-still.webp`): `?nohud=1` hides the text frame so
+  a picture of the bare board can be taken. `start-still.webp` is that picture (idle, 1920x1080,
+  empty main chip) and is the backdrop of `components/app/welcome-view.tsx`, so the start screen
+  runs no animation. To remake it, take a windowless screenshot (Chrome `--headless=new
+  --window-size=1920,1080 --virtual-time-budget=8000`) of
+  `board.html?shot=idle&t=6000&nohud=1&name=%20&dots=0`, then save it as WebP (quality 82).
 - **The CPU workers' chips** (`board.html`, `core.js`): two background ICs stand for
   Othos's CPU workers, picked largest-first among the ICs that a trace from the main
   chip runs to (then the largest other ICs, with a dashed link drawn), so they're the

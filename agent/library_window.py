@@ -17,6 +17,7 @@ sys.path.insert(0, str(HERE))
 import library  # noqa: E402
 import library_add  # noqa: E402
 import s3_source  # noqa: E402
+from othos_common import load_env  # noqa: E402
 
 BG, PANEL, INK, DIM = "#020705", "#050C08", "#C8E6D2", "#788C82"
 FILL, LINE, HOVER = "#0E1019", "#403569", "#19182B"
@@ -146,7 +147,7 @@ class AwsHelp(tk.Toplevel):
 class Window(tk.Tk):
     def __init__(self):
         super().__init__()
-        s3_source.load_env()
+        load_env()
         self.title("Add documents to the library")
         self.minsize(640, 460)
         self.geometry("820x620")
@@ -248,7 +249,7 @@ class Window(tk.Tk):
             self.after(100, self.show_help)
 
     def show_help(self, force: bool = False) -> None:
-        s3_source.load_env()
+        load_env()
         hidden = library_add.ui_state().get("hide_aws_help", False)
         if force or (not hidden and s3_source.missing()):
             AwsHelp(self, s3_source.settings()["bucket"])
@@ -258,7 +259,7 @@ class Window(tk.Tk):
     # -- from this computer
     def add_rows(self, files) -> None:
         for f in library_add.expand(files):
-            if f.suffix.lower() not in library_add.KINDS:
+            if f.suffix.lower() not in library.KINDS:
                 self.say(f"Skipped {f.name}: only .pdf, .txt and .md files can be added.", "bad")
                 continue
             size = f"{f.stat().st_size / 1048576:.1f} MB" if f.stat().st_size > 1048576 else f"{max(1, f.stat().st_size // 1024)} KB"
@@ -281,7 +282,7 @@ class Window(tk.Tk):
 
     # -- from AWS
     def list_aws(self) -> None:
-        s3_source.load_env()
+        load_env()
         if s3_source.missing():
             self.show_help(force=True)
             return

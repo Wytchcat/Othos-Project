@@ -3,7 +3,9 @@
 # ---------------------------------------------------------
 # This script locates csc.exe (Framework64 then Framework v4.0.30319),
 # compiles OthosSetup.cs into a WinExe, and prints the resulting path.
-# It does not copy resources, ask for input, or launch anything.
+# The Othos logo goes in as the exe's and its windows' icon (from agent\icons in the public copy, icons in the
+# owner's own folder; without it the exe is built with Windows' own icon).
+# It does not ask for input or launch anything.
 
 # Locate csc.exe
 $cscPath = $null
@@ -42,6 +44,14 @@ $buildArgs = @(
     "/out:`"$outputExe`""           # Output file
     "`"$sourceFile`""               # Source file
 )
+foreach ($ico in '..\agent\icons\othos-tray.ico', '..\..\icons\othos-tray.ico') {
+    $icoPath = Join-Path $PSScriptRoot $ico
+    if (Test-Path $icoPath) {
+        $icoPath = (Resolve-Path $icoPath).Path
+        $buildArgs += "/win32icon:`"$icoPath`"", "/resource:`"$icoPath`",othos.ico"
+        break
+    }
+}
 
 Write-Host "Compiling OthosSetup.exe..."
 & $cscPath @buildArgs

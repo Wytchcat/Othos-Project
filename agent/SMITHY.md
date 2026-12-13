@@ -34,6 +34,41 @@ it and copy what you want into place yourself, on screen.
   `list | status | types | log | cancel [ID] | models | set-model code NAME`
   `| add review PATH | add fix PATH WHAT | add script WHAT | add build WHAT`
   `| add joomla WHAT [--file PATH] | add followup ID QUESTION`
+- **A version built outside The Smithy** (Nov 27 2026): `smithy.py adopt ID FOLDER --request FILE --by WHO
+  --expect PATH=HASH [--expect ...] [--log FILE]` records FOLDER as the next version of kept task ID: a follow-up
+  task with its own draft folder, plan and result file, so the next request can follow on from it. No model is
+  called and nothing is run. It's refused unless every file is task ID's byte for byte except the listed ones, each
+  of which must differ (or be new) and have the hash given (`git hash-object --no-filters`, 7+ characters); no file
+  of task ID may be missing, and `.env`, `state\`, `.git` or a file type a build can't hold are refused. The task
+  waits in review like any other; `continue` refuses it (no model may rewrite it). An adopted task has no Sandbox run
+  of its own, so a follow-up of it takes "what was already failing" from the nearest earlier version that has one,
+  and its result says which (fix 9a, after task 94).
+- **A build from a request folder** (Nov 29 2026, `smithy_given.py`): `smithy.py add build --from FOLDER [--no-ask]`.
+  The folder's `REQUEST.md` is the request. Its other files (the customer's data and tests, UTF-8 text only; no links,
+  no private names) are copied with their SHA-256 into `drafts\smithy\given\`, and the request gets a list of them.
+  In the build, each is copied in and checked against its hash, left out of the plan, never chosen for a fix, and put
+  back by code before each check, each test run and at the end if a step changed it (the result says so). Given tests
+  decide when it's done: no `test_request.py` is written, and none of them is judged wrong. A given data file reaches
+  the model only as its first 20 lines, line count and hash. The code and the tests read the whole file.
+  A build problem in a given file is the customer's: it never goes to a fix round and doesn't count against
+  "checks clean"; the result lists it under "In the given files" (fix G1, after task 107).
+- **No answers in the code** (Nov 29 2026, `smithy_answers.py`, known problem 22). A build problem for an `if` that
+  compares with a constant and then sets or returns a constant a test uses (and the request doesn't name), such as
+  task 91's `if term == "MyVar": term = "MyClass"`; and for a literal holding 10 or more of a request folder's data
+  codes. Not counted: constants under 3 characters, `__name__` checks, states the file sets itself.
+- **A README the request keeps** ("every other file stays exactly as it is, README.md included", "README.md stays
+  unchanged"): the earlier README is kept byte for byte, with no model call (fix 9b).
+- **Rules about the tests themselves** (Nov 28 2026, fixes 9k-9l): a request's rule about how its tests are written
+  ("new tests never change folder", "the only change to test_academy.py") isn't asked for as a test; The Smithy's
+  guards check it (no folder change, no module reload, no clear=True, no test reading its own file, a file held to the
+  one line the request gives) and the report names it.
+- **A file held to the line the request gives** (Nov 29 2026, fixes 11a-11c): the rule is read from the whole change,
+  also inside a stage; a stage's own edits of a test file get the same guards; and before each check and each test
+  run, a held file that has more is put back by code to the earlier version's file with that line, where the request
+  puts it ("as its third line", "right after its `import os`"), with a note in the result.
+- **Smaller, the same day** (fixes 11d-11f): a test this run wrote in the request's own tests file is judged on its
+  first failure; a change quoted as the line was before an exact "`A` becomes `B`" counts when the file has it
+  changed; lines a file's own entry in "Files that change" changes by number aren't listed as past what it allows.
 
 ## Task types
 
@@ -160,7 +195,14 @@ If two accounts must run The Smithy at the same time, give one of them its own O
 |---|---|
 | `smithy.json` | Settings: back end, model, threads, games, build limits, code folders |
 | `smithy.py` | The Smithy (its command line, on the shared engine `worker_engine.py`) |
-| `smithy_jobs.py` | Its task types, prompts and the build steps; where build files may go |
+| `smithy_jobs.py` | Its task types and the build steps; the reply to a proposal |
+| `smithy_prompts.py` | What every model call is told (the system prompt, the Joomla rules) |
+| `smithy_write.py` | The write stage: asking for a whole file or for edits, applying them, the guards after an edit |
+| `smithy_buildcheck.py` | The build checks per language (C#, PowerShell, Python) before the tests and README |
+| `smithy_testguard.py` | The test guards: a test weakened, skipped, copied, emptied or leaky is caught, and test edits refused |
+| `smithy_readmecheck.py` | The README's examples: read (missing imports, `%NAME%`, copyright lines; code repairs them) and run in the Sandbox. Notes only, never the gate |
+| `smithy_notes.py` | Reading the request's numbered changes and the README against them: notes for the report, never the gate |
+| `smithy_plan.py` | The plan stage: the plan call and reading its files list, where build files may go, the proposal and its cost line |
 | `worker_files.py` | Which files it may read |
 | `worker_cloud.py` | Other model providers by API key: off until turned on, with the safeguards (shared) |
 | `worker_shared.py`, `worker_queue.py`, `worker_backend.py` | Shared with Firestarter |
@@ -281,7 +323,7 @@ into git or a shared copy.
   - `smithy.py out-choice TASK local|wait` answers from the command line. To skip the
     question and always finish on this PC, set `cloud.when_all_out` to `"local"` (default `"ask"`).
   - "Slow down" with a wait of a minute or less: it waits, then tries the same provider again.
-  - A provider that ran out is skipped for a while (an hour, or as long as it asks; a day for
+  - A provider that ran out is skipped for a while (an hour, or as long as it asks; half an hour for
     "no credit"); the window shows "Out of free tokens for now".
   - A provider reaching your daily token limit is skipped until midnight, like one that ran out.
   Your dollar limit (all providers together) or the per-task limit going over sends the job
@@ -350,7 +392,9 @@ the step line says why. A task on this PC's model alone fails with that reason. 
     least `max_tokens_per_task` and at most `auto_task_tokens_max` (600,000, your ceiling). The
     estimate counts each file written, the checklist before and after each check round, a few fix
     edits a round (half asked again), the stages of a new version, the plan and the README, plus
-    20% spare. Files are taken as about 4,500 characters each, or the earlier version's size. It's
+    20% spare. Files are taken as about 4,500 characters each, or the earlier version's size. A
+    request folder's given files are counted in every call, as they're shown, with room for a
+    long reply to be asked to carry on 4 times. It's
     a ceiling for the worst case (every round needing fixes), not what it expects to spend.
     Academy phase 1's 8 files come to about 470,000; a 2-file installer version about 310,000
     (they used 30,000 to 110,000). The Progress window says the limit and how it was worked out,

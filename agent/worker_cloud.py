@@ -524,10 +524,11 @@ def command(argv: list[str], config_path: Path) -> bool:
               else f"{p.spoken}: nothing counted today")
     elif cmd == "set-limits":
         try:
-            cc["max_tokens_per_day"] = max(0, int(float(argv[2])))
+            # "none" (an empty box in the window): no daily token limit for this worker (Nov 27)
+            cc["max_tokens_per_day"] = None if argv[2].strip().lower() in ("none", "") else max(0, int(float(argv[2])))
             cc["max_usd_per_day"] = max(0.0, float(argv[3]))
         except (IndexError, ValueError):
-            raise SystemExit("usage: set-limits TOKENS_PER_DAY USD_PER_DAY")
+            raise SystemExit("usage: set-limits TOKENS_PER_DAY|none USD_PER_DAY")
         save()
         print("saved")
     else:                                             # test-provider: one tiny request, nothing of the user's
@@ -603,7 +604,7 @@ def pick(cfg: dict, raw_params: dict, task_type: str, local=None):
                 except ProviderCapOut as e:            # its day is used: kept, out until midnight, so a long
                     log.info("switch order: %s out until midnight (%s)", n, e)    # task gets it back then
                     b, m = pick(cfg, {**params, "cap_later": True}, task_type)    # (Nov 16, task 56 ran past
-                    _mark_out(n, _to_day_end(n))                                  # midnight without Cerebras)
+                    _mark_out(n, _to_day_end(n), mine=True)                       # midnight without Cerebras)
                 links.append((n, PROVIDERS[n].spoken, b, m))
             except ValueError as e:
                 log.info("switch order: %s skipped (%s)", n, e)
@@ -660,9 +661,11 @@ def _provider_day(name: str, now: float | None = None) -> str:
     return time.strftime("%Y-%m-%d", time.localtime(t))
 
 
-def _provider_used(u: dict, name: str, now: float | None = None) -> int:
-    """Tokens a provider has used on its own day (0 once its day has turned; an entry with no day is today's here)."""
-    mine = (u.get("providers") or {}).get(name) or {}
+def _provider_used(u: dict, name: str, now: float | None = None, worker: str = "") -> int:
+    """Tokens a provider has used on its own day (0 once its day has turned; an entry with no day is today's here).
+    With a worker: that worker's own calls only (max_tokens_per_day counts each worker's own use, Nov 27)."""
+    counts = ((u.get("workers") or {}).get(worker) or {}) if worker else (u.get("providers") or {})
+    mine = counts.get(name) or {}
     t = time.time() if now is None else now
     if mine.get("day", time.strftime("%Y-%m-%d", time.localtime(t))) != _provider_day(name, t):
         return 0
@@ -705,20 +708,41 @@ def _today(u: dict) -> dict:
         # a provider still on its own day (UTC, past midnight here) keeps its count
         keep = {n: v for n, v in (u.get("providers") or {}).items()
                 if isinstance(v, dict) and v.get("day") and v.get("day") == _provider_day(n)}
+        workers = {w: {n: v for n, v in (ps or {}).items()
+                       if isinstance(v, dict) and v.get("day") and v.get("day") == _provider_day(n)}
+                   for w, ps in (u.get("workers") or {}).items() if isinstance(ps, dict)}
         u.clear()
-        u.update({"day": day, "providers": keep, "tasks": tasks})
+        u.update({"day": day, "providers": keep, "tasks": tasks, "workers": {w: ps for w, ps in workers.items() if ps}})
     return u
 
 
 # max_tokens_per_task counts the whole task, every step and every provider (Nov 14, review item 5:
 # it counted each call on its own, so a build's automatic fix rounds had no limit at all). The
 # running total is kept in the usage file under "tasks", so a pause or a retry carries it on.
-_TASK = {"key": "", "limit": None, "why": ""}
+_TASK = {"key": "", "limit": None, "why": "", "worker": ""}
 
 
 def begin_task(key: str) -> None:
     """The task this worker is on now: "smithy:26" (worker and task number; each worker numbers its own)."""
     _TASK.update(key=str(key or ""), limit=None, why="")
+
+
+def set_worker(name: str) -> None:
+    """Which worker this program is, for when no task is running (its Providers window): worker_engine.main."""
+    _TASK["worker"] = str(name or "")
+
+
+def _worker() -> str:
+    """The worker whose own use max_tokens_per_day counts: the running task's ("smithy:26" -> "smithy"), else this
+    program's (set_worker), else '' (a call with no worker counts against the provider's total)."""
+    return _TASK["key"].split(":", 1)[0] if _TASK["key"] else _TASK["worker"]
+
+
+def _day_cap(cc: dict) -> int | None:
+    """max_tokens_per_day, or None when the worker's settings have it set to null (no daily token limit; Nov 27,
+    the user: "It should only apply to the smithy. with its repeated tests."). Missing = 1,000,000 as before."""
+    cap = cc.get("max_tokens_per_day", 1_000_000)
+    return None if cap is None else int(cap)
 
 
 def set_task_limit(tokens: int, why: str = "") -> None:
@@ -748,6 +772,10 @@ def reset_today(name: str) -> bool:
     u = _today(_usage())
     had = (u.get("providers") or {}).pop(name, None) is not None
     had = (u.get("out") or {}).pop(name, None) is not None or had
+    for w in (u.get("workers") or {}).values():                   # each worker's own count of it, too
+        had = w.pop(name, None) is not None or had
+    for w in (u.get("worker_out") or {}).values():
+        had = w.pop(name, None) is not None or had
     if had:
         USAGE_PATH.parent.mkdir(exist_ok=True)
         USAGE_PATH.write_text(json.dumps(u, indent=2), encoding="utf-8")
@@ -920,20 +948,50 @@ def _check_budget(cc: dict, name: str, task_tokens: int, whole_task: bool = True
     if check_price and (why := unpriced(cc, name, model)):
         raise Unpriced(why)
     u = _today(_usage())
-    used = _provider_used(u, name)                                  # this provider's tokens on its own day
-    usd = sum(v.get("usd", 0.0) for v in u["providers"].values())  # dollars: all providers together
-    so_far = int((u.get("tasks") or {}).get(_TASK["key"], 0)) if _TASK["key"] else 0
-    limit = task_limit(cc)
-    if whole_task and so_far + task_tokens > limit:
-        which = "its own limit, set from " + _TASK["why"] if _TASK.get("limit") else "max_tokens_per_task"
-        raise BudgetOut(f"this task used its limit of {limit:,} cloud tokens "
-                        f"({which}, the whole task; {so_far + task_tokens:,} so far)")
-    cap = int(cc.get("max_tokens_per_day", 1_000_000))
-    if used + task_tokens > cap:
+    used = _provider_used(u, name, worker=_worker())               # this worker's tokens on the provider's own day
+    usd = sum(v.get("usd", 0.0) for v in u["providers"].values())  # dollars: all providers and workers together
+    if whole_task and (why := _task_over(cc, task_tokens, u)):
+        raise BudgetOut(why)
+    cap = _day_cap(cc)
+    if cap is not None and used + task_tokens > cap:
         who = PROVIDERS[name].spoken if name in PROVIDERS else name
         raise ProviderCapOut(f"{who} reached today's limit of {cap:,} tokens (max_tokens_per_day, each provider)")
     if cc.get("max_usd_per_day") is not None and usd > float(cc["max_usd_per_day"]):
         raise BudgetOut(f"today's cloud spending limit is used up (${cc['max_usd_per_day']})")
+
+
+def _task_over(cc: dict, task_tokens: int, u: dict | None = None) -> str:
+    """Why `task_tokens` more would take this task past its limit ('' when they fit): the task's own limit
+    (set_task_limit), else max_tokens_per_task."""
+    u = _today(_usage()) if u is None else u
+    so_far = int((u.get("tasks") or {}).get(_TASK["key"], 0)) if _TASK["key"] else 0
+    limit = task_limit(cc)
+    if so_far + task_tokens <= limit:
+        return ""
+    which = "its own limit, set from " + _TASK["why"] if _TASK.get("limit") else "max_tokens_per_task"
+    # what's used, and the step that would pass it, said apart (fix 9o; Nov 28, task 97: "1,172,555 so far" was the
+    # tokens used plus the next step, and the figures went up and down while the task's own total was 1,125,061)
+    if so_far >= limit:
+        return f"this task used its limit of {limit:,} cloud tokens ({which}, the whole task; {so_far:,} used)"
+    return (f"this task's next step would pass its limit of {limit:,} cloud tokens "
+            f"({which}, the whole task; {so_far:,} used, about {task_tokens:,} more for this step)")
+
+
+def task_room() -> int | None:
+    """Cloud tokens left under the running task's own limit (set_task_limit); None when it has none (fix 9n)."""
+    if not _TASK.get("key") or not _TASK.get("limit"):
+        return None
+    return int(_TASK["limit"]) - task_tokens()
+
+
+def _room_before_sending(cc: dict, messages: list[dict]) -> None:
+    """The task's own limit, checked BEFORE a cloud call is sent, with the prompt's size (about 4 characters a
+    token). Until Nov 27 it was checked only while the answer streamed in, after the provider had taken (and
+    counted) the whole prompt: task 90 sent 5 calls past its 1,200,000 and threw their answers away (about
+    78,000 tokens). Only the task's limit: the daily cap and the dollar limit are checked as before."""
+    why = _task_over(cc, sum(len(str(m.get("content", ""))) for m in messages) // 4)
+    if why:
+        raise BudgetOut(why)
 
 
 def _record(cc: dict, name: str, tin: int, tout: int) -> None:
@@ -947,6 +1005,14 @@ def _record(cc: dict, name: str, tin: int, tout: int) -> None:
     v["out"] += tout
     v["calls"] += 1
     v["usd"] = round(v["usd"] + _cost(cc, name, tin, tout), 6)
+    if w := _worker():                                 # each worker's own count, for its max_tokens_per_day
+        mine = u.setdefault("workers", {}).setdefault(w, {})
+        e = mine.get(name)
+        if not isinstance(e, dict) or e.get("day") != day:
+            e = mine[name] = {"in": 0, "out": 0}
+        e["day"] = day
+        e["in"] += tin
+        e["out"] += tout
     if _TASK["key"]:
         tasks = u.setdefault("tasks", {})
         tasks[_TASK["key"]] = int(tasks.get(_TASK["key"], 0)) + tin + tout
@@ -961,15 +1027,50 @@ def usage_today() -> dict:
 
 
 def _out_until(name: str) -> float:
-    """When a provider that ran out may be tried again (0 = it's fine). Forgotten each new day."""
-    return float((_today(_usage()).get("out") or {}).get(name, 0))
-
-
-def _mark_out(name: str, seconds: float) -> None:
+    """When a provider that ran out may be tried again (0 = it's fine). Forgotten each new day. A rest the provider
+    asked for counts for every worker; one from a worker's own max_tokens_per_day only for that worker."""
     u = _today(_usage())
-    u.setdefault("out", {})[name] = time.time() + seconds
+    shared = float((u.get("out") or {}).get(name, 0))
+    own = float(((u.get("worker_out") or {}).get(_worker()) or {}).get(name, 0)) if _worker() else 0.0
+    return max(shared, own)
+
+
+def _mark_out(name: str, seconds: float, no_credit: bool = False, mine: bool = False) -> None:
+    """mine=True: out only for this worker (its own max_tokens_per_day is used up), not for the other worker."""
+    u = _today(_usage())
+    if mine and _worker():
+        u.setdefault("worker_out", {}).setdefault(_worker(), {})[name] = time.time() + seconds
+        USAGE_PATH.parent.mkdir(exist_ok=True)
+        USAGE_PATH.write_text(json.dumps(u, indent=2), encoding="utf-8")
+        return
+    until = u.setdefault("out", {})[name] = time.time() + seconds
+    if no_credit:
+        u.setdefault("no_credit", {})[name] = until    # true only while it's this same rest (_credit_rest)
     USAGE_PATH.parent.mkdir(exist_ok=True)
     USAGE_PATH.write_text(json.dumps(u, indent=2), encoding="utf-8")
+
+
+def _credit_rest(name: str) -> bool:
+    """Is it resting because its account has no credit left? Its rest ends in a retry, not in free tokens."""
+    until = _out_until(name)
+    return bool(until) and (_today(_usage()).get("no_credit") or {}).get(name) == until
+
+
+def no_credit_now(name: str, now: float | None = None) -> bool:
+    """It said "no credit left" (402) and that rest isn't over yet (fixes 10a, 10b; Nov 28, task 100: Cerebras's 2nd
+    key had no credit, yet doubled the task's limit and set the size of nine steps)."""
+    return _credit_rest(name) and _out_until(name) > (time.time() if now is None else now)
+
+
+def resting_now(name: str, now: float | None = None) -> bool:
+    """It's out (said no, or its day is used up) until a time still ahead."""
+    return _out_until(name) > (time.time() if now is None else now)
+
+
+def _first_back(outs: list[tuple[str, float]]) -> float:
+    """When free tokens are next back, from (name, until): one with no credit left only counts when they all are
+    (Nov 14, task 51 woke every 7 minutes for nothing; each wake asks the user again and promises a time)."""
+    return min([t for n, t in outs if not _credit_rest(n)] or [t for _, t in outs], default=0)
 
 
 def switch_out(cfg: dict) -> dict:
@@ -981,16 +1082,17 @@ def switch_out(cfg: dict) -> dict:
     names = [str(n).lower() for n in cc.get("switch_order", []) if str(n).lower() in PROVIDERS]
     on = [str(e).lower() for e in cc.get("enabled", [])]
     names = [n for n in names if n in on and not PROVIDERS[n].local]
-    u, now, cap = usage_today(), time.time(), int(cc.get("max_tokens_per_day", 1_000_000))
-    out = []
+    u, now, cap = usage_today(), time.time(), _day_cap(cc)
+    out, rests = [], []
     for n in names:
         until = _out_until(n)
-        if until <= now and _provider_used(u, n, now) >= cap:
+        if until <= now and cap is not None and _provider_used(u, n, now, worker=_worker()) >= cap:
             until = now + _to_day_end(n)
         if until > now:
             out.append((PROVIDERS[n].spoken, until))
+            rests.append((n, until))
     return {"order": [PROVIDERS[n].spoken for n in names], "out": out,
-            "all_out": bool(names) and len(out) == len(names), "back_ts": min((t for _, t in out), default=0)}
+            "all_out": bool(names) and len(out) == len(names), "back_ts": _first_back(rests)}
 
 
 def _to_midnight() -> float:
@@ -1005,6 +1107,15 @@ def _to_utc_midnight(now: float | None = None) -> float:
     return max(60.0, 86400 - (t % 86400))
 
 
+# a provider with no credit left (402) is asked again this often, so a top-up is found the same day (Nov 23: Cerebras's
+# 1st key was topped up but rested until midnight here)
+NO_CREDIT_REST = 1800.0
+
+
+def _no_credit(e: Exception) -> bool:
+    return isinstance(e, Refused) and e.status == 402
+
+
 def rest_after(e: Exception, fails: int, now: float | None = None) -> float:
     """How long a provider rests after saying no, the `fails`-th time in this task: 10, 20, 40 minutes... but never past
     midnight here (today's usage is forgotten then). A refusal that says its own DAY is used up ("Tokens per day limit
@@ -1013,6 +1124,8 @@ def rest_after(e: Exception, fails: int, now: float | None = None) -> float:
     cap = max(_to_midnight(), 60.0)
     if isinstance(e, Refused) and _why_short(e) == "its day is used up":
         return min(_to_utc_midnight(now), cap)
+    if _no_credit(e):
+        return min(NO_CREDIT_REST, cap)                # not longer each time: a top-up isn't a matter of waiting
     return min(_rest_for(e) * 2 ** (max(fails, 1) - 1), cap)
 
 
@@ -1020,7 +1133,7 @@ def _rest_for(e: Exception) -> float:
     """How long to leave a provider alone after it said no."""
     if isinstance(e, Refused):
         if e.status == 402:
-            return 24 * 3600                           # no credit left
+            return NO_CREDIT_REST
         if e.status == 429:
             return e.retry_after or 3600               # out of free tokens / over its limit
         if e.status in (401, 403, 404):
@@ -1196,13 +1309,28 @@ class Chain:
 
     def _first_ceiling(self, max_tokens: int) -> int:
         """The most a step may be for the first provider in the order with a per-minute token limit: that limit less
-        the reply's room (0 when none has one)."""
-        for name, _spoken, _backend, m in self.links:
-            if _too_small(m):
+        the reply's room (0 when none has one). `self.ceiling_who`: whose minute it is ("" when none).
+        Passed over (fix 10b; Nov 28, task 100: the log named Cerebras's 2nd key, out with no credit, for nine cuts): one
+        that's resting, and one whose minute is below cloud.cloud_step_tokens, which a big step skips anyway (Groq's
+        8,000), so it never sizes a step for all the others."""
+        aim = int(self.cc.get("cloud_step_tokens", 20_000) or 0)
+        self.ceiling_who = ""
+        # a small minute sizes the step only when every provider still up has one (an unlimited one takes it whole)
+        small, unlimited = None, False
+        for name, spoken, _backend, m in self.links:
+            if _too_small(m) or resting_now(name):
                 continue
             tpm = pace_for(self.cc, name).get("tpm", 0)
+            if tpm and aim and tpm - reply_room(max_tokens) < aim:
+                small = small or (spoken, tpm)
+                continue
             if tpm:
+                self.ceiling_who = spoken
                 return max(0, tpm - reply_room(max_tokens))
+            unlimited = True
+        if small and not unlimited:
+            self.ceiling_who = small[0]
+            return max(0, small[1] - reply_room(max_tokens))
         return 0
 
     def chat(self, model: str, messages: list[dict], threads: int, max_tokens: int, should_stop) -> str:
@@ -1229,7 +1357,7 @@ class Chain:
                 log.info("switching: step cut to fit the first provider's minute: about %d -> %d tokens",
                          prompt_tokens(messages), prompt_tokens(fitted))
                 steps.info("This step was cut to fit %s's minute (files it isn't about left out): about %s tokens.",
-                           self.links[0][1], f"{prompt_tokens(fitted):,}")
+                           getattr(self, "ceiling_who", "") or self.links[0][1], f"{prompt_tokens(fitted):,}")
                 messages = fitted
         short_waits = 0
         while True:
@@ -1264,7 +1392,7 @@ class Chain:
             if not can:                                # none takes a step this big, today or later: say so
                 return self._local(ValueError(f"no provider in the switch order takes a step this big (about "
                                               f"{size:,} tokens)"), messages, threads, max_tokens, should_stop)
-            back = min(_out_until(l[0]) for l in can)
+            back = _first_back([(l[0], _out_until(l[0])) for l in can])
             if self.ask(back) == "local":
                 if too_long:                           # it can't hold this step: keep waiting instead
                     log.info("switching: 'this PC' chosen, but %s; waiting for free tokens", too_long)
@@ -1313,8 +1441,10 @@ class Chain:
                              and not (l[0] in self.too_big and size >= self.too_big[l[0]]) and not _too_small(l[3])
                              and 0 <= pace_wait(self.cc, l[0], need) < room), None)
                 if twin is not None:
-                    log.info("switching: %s's minute is full for %.0f s more; its other key, %s, has room sooner",
-                             spoken, room, twin[1])
+                    # where it really goes next: free first, so another provider can come before the other key (Nov 23)
+                    log.info("switching: %s's minute is full for %.0f s more; its other key, %s, has room sooner, so this "
+                             "step isn't waiting for it: on down the order, %s", spoken, room, twin[1],
+                             f"{later[0][1]} first" if later[0][0] != twin[0] else f"{twin[1]} next")
                     passed[twin[0]] = order[i - 1]
                     continue
             if room > float(self.cc.get("pace_max_wait", 90)):
@@ -1354,8 +1484,8 @@ class Chain:
                     log.warning("switching: %s; going to this PC's model", e)
                     steps.info("%s. Going to this PC's model.", str(e)[:1].upper() + str(e)[1:])
                     return self._local(e, messages, threads, max_tokens, should_stop)
-                except ProviderCapOut as e:            # this provider's own day is used up: the next one
-                    _mark_out(name, _to_day_end(name))
+                except ProviderCapOut as e:            # this worker's own day on it is used up: the next one
+                    _mark_out(name, _to_day_end(name), mine=True)
                     self.why_not[spoken] = "its day is used up"
                     log.warning("switching: %s; trying the next", e)
                     steps.info("%s; trying the next provider.", e)
@@ -1386,7 +1516,8 @@ class Chain:
                                    spoken)
                         break
                     self.fails[name] = self.fails.get(name, 0) + 1     # 10, 20, 40 minutes... up to midnight
-                    _mark_out(name, rest_after(e, self.fails[name]))   # a day limit: its own reset (UTC midnight)
+                    # a day limit: its own reset (UTC midnight); no credit: asked again in half an hour
+                    _mark_out(name, rest_after(e, self.fails[name]), no_credit=_no_credit(e))
                     log.warning("switching: %s can't take this step (%s); trying the next", spoken, str(e)[:160])
                     self.why_not[spoken] = _why_short(e)
                     steps.info("%s can't take this step; trying the next provider.", spoken)
@@ -1517,6 +1648,8 @@ class OpenAICompatible(_Base):
                                        "json_schema": {"name": "answer", "schema": schema, "strict": True}}
         if self.p.local and not model:
             body.pop("model")
+        if not self.p.local:                            # nothing is sent past the task's limit (Nov 27, task 90)
+            _room_before_sending(self.cc, messages)
         out, tin, tout, accepted = [], 0, 0, False
         try:
             # a cloud provider that sends nothing for 3 minutes is given up on (the next provider takes the step); a
@@ -1556,6 +1689,8 @@ class AnthropicCloud(_Base):
         msgs = _clean(messages)
         system = "\n\n".join(m["content"] for m in msgs if m["role"] == "system")
         convo = [m for m in msgs if m["role"] != "system"] or [{"role": "user", "content": "Go ahead."}]
+        if not self.p.local:                            # nothing is sent past the task's limit (Nov 27, task 90)
+            _room_before_sending(self.cc, messages)
         client = anthropic.Anthropic(api_key=self.key, base_url=self.url, max_retries=2)
         out, tin, tout, accepted = [], 0, 0, False
         try:

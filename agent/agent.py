@@ -18,10 +18,11 @@ from urllib.parse import urlparse
 
 import httpx
 import psutil
-from dotenv import load_dotenv
 from pydantic import BeforeValidator
 
-load_dotenv()  # must run before anything reads environment variables
+from othos_common import load_env
+
+load_env()  # .env, then the keys saved with Windows' protection; must run before anything reads environment variables
 
 from livekit import agents, rtc
 from livekit.agents import inference, llm
@@ -41,6 +42,7 @@ from livekit.agents import (
 )
 from livekit.agents.utils.images import EncodeOptions, ResizeOptions, encode as encode_image
 from livekit.agents.types import FlushSentinel
+from livekit.agents.tokenize.basic import split_words   # LiveKit's own word count for its min_words rule
 from livekit.plugins import deepgram, openai, rime, silero
 from tavily import AsyncTavilyClient
 
@@ -50,16 +52,20 @@ import workers_voice  # (its INSTALLED list, for the self-check)
 import selfcheck  # the quiet self-check behind "How are you?"
 import voices  # who is speaking, when speech-to-text labels speakers (feeds guest mode)
 import about_othos  # "what model are you on?", version, online, how busy the PC is: answered by code
+import notes_intent  # what the user wants done with notes, from their own words
 import llm_server  # the conversation on llama-server when voice-llm.json says so (a prompt top that never changes)
 import searchctx  # searches keep the topic and the user's town: searchctx.py
 import searchgate  # turns that must not start a web search (it only takes searches away): searchgate.py
+import turnguard  # what stops what: one table for the guards code checks before it acts (turnguard.py)
 import library  # the user's own saved reference pages: library.py
 import google_tools  # Google Calendar (read-only) once connected: google_tools.py, google-connect.ps1
 import held as holdon  # what the user asked Othos to hold on to (held.py: permanent disability, pronouns, names): caught by code, kept in state\held.json
 import ownerpin  # the owner PIN, typed in a window, for powerful actions (code chat first): ownerpin.py
+from othos_common import write_atomic  # a whole file or nothing
 import humor  # hints about the jokes ("go easy on the puns"): caught by code, kept in state\humor.json
 import sources  # free sources tried before Tavily: sources.py
 import personal  # the user's name, town, feeds and respellings: personal.json
+import env_audit  # which secret-looking settings still sit in plain text in .env (names only): env_audit.py
 
 # The assistant's own name: "Othos" unless personal.json's assistant.name says otherwise.
 # The code that recognises "Othos, ..." in what the user says (addressing, stop words,
@@ -243,9 +249,14 @@ _RELATIVE_DAY = re.compile(
 # Notes never hold secrets (save_note): checked in code, not left to the model (the tool's description said so, but
 # only the model read it). A password or PIN given with its value, a card number (passes the card check), a bank
 # account or routing number, a social security number. "My password manager is great" has no value, so it's fine.
+# Where a password is kept isn't the password ("the wifi password is on the fridge", gauntlet Nov 26): only a place, in
+# lower-case words, with nothing after it ("on the fridge, it's Bluebell42" and "in capitals: SPARROW" are refused).
+_PASS_IS = re.compile(r"\bpass(?:word|code|phrase)\s*(?:is|was|=|:)\s*(?P<rest>\S[^.!?]*)", re.I)
+_PLACE_ONLY = re.compile(
+    r"(?i:(?:(?:written|stuck|taped|kept|stored|saved|pinned)\s+)?(?:on|in|under|behind|inside|beside|by|near|next to|"
+    r"on the back of|at the back of))\s+(?i:the|my|a|our|your)(?:\s+(?!(?:and|but|it|its|is|was|which|that)\b)[a-z]+){1,5}")
 _SECRET_WORDS = re.compile(
-    r"\bpass(?:word|code|phrase)\s*(?:is|was|=|:)\s*\S"
-    r"|\bpin(?:\s+(?:number|code))?\s*(?:is|was|=|:)\s*\d"          # "the pin is in the cushion" is sewing
+    r"\bpin(?:\s+(?:number|code))?\s*(?:is|was|=|:)\s*\d"          # "the pin is in the cushion" is sewing
     r"|\b(?:account|routing|acct)\s*(?:number|no\.?|#)?\s*(?:is|:)?\s*\d[\d\s-]{4,}"
     r"|\bsocial\s+security\b[^.]{0,30}\d|\b\d{3}-\d{2}-\d{4}\b", re.I)
 _CARD_DIGITS = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
@@ -265,45 +276,25 @@ def _secret_in(text: str) -> bool:
     t = (text or "").replace("’", "'")
     if _SECRET_WORDS.search(t):
         return True
+    if any((rest := m.group("rest").strip()) and not _PLACE_ONLY.fullmatch(rest) for m in _PASS_IS.finditer(t)):
+        return True
     return any(_passes_card_check(re.sub(r"\D", "", m.group(0))) for m in _CARD_DIGITS.finditer(t))
 
 
 # Notes saved and found by code from the user's own words (model output fixes plan, fix 2): in the Nov 23 Granite trial
-# the model said "I've saved Jane's birthday" and saved nothing; a model can't be trusted to call the tool.
-# "Remember that my dentist is Tuesday", "Please make a note: ...", "Don't forget the vet is at 4". Not "Remember when
-# we...", "Remember to call Jane" (a reminder: Othos has no timed reminders), "Remember me?", "Remember, it's late".
-_SAVE_ASK = re.compile(
-    r"^\W*(?:(?:hey|ok(?:ay)?|so|and|othos)\W+)*(?P<lead>(?:(?:can|could|would|will)\s+you\s+)?)(?:please\s+)?"
-    r"(?:remember|make\s+a\s+note(?:\s+of)?|take\s+a\s+note|save\s+a\s+note|write\s+(?:this|that|it)\s+down|"
-    r"don'?t\s+(?:let\s+me\s+)?forget)(?:\s+(?:that|this))?(?:\s*:\s*|\s+)"
-    r"(?!(?:when|how|what|where|who|why|if|whether|to|me|it|him|her|them|us|this|that)\b)(?P<note>\w.{2,}?)\W*$",
-    re.I)
-# "What did I tell you about Jane?", "Did I mention how I take my tea?", "When is my dentist appointment?".
-# Not "Did I tell you I got a kitten?" (news, not a question about a note), "When is Easter?".
-_FIND_ASK = re.compile(
-    r"\bwhat\s+did\s+i\s+(?:tell|say\s+to|mention\s+to)\s+you\s+about\s+(?P<q1>.+)"
-    r"|\bdid\s+i\s+(?:tell\s+you|mention|say)\s+(?P<q2>(?:how|when|what|where|which)\b.+)"
-    r"|\bwhen(?:'s|\s+is|\s+was)\s+(?P<q3>(?:my|our)\s+.+)", re.I)
-
-
-def _save_ask(text: str) -> str | None:
-    """The note to save when the user's own words ask for one, else None."""
-    t = (text or "").replace("’", "'").strip()
-    m = _SAVE_ASK.match(t)
-    if not m or re.match(r"^\W*(?:\w+\W+){0,3}?remember\s*,", t, re.I):
-        return None                      # "Remember, it's late": a figure of speech
-    if t.endswith("?") and not m.group("lead"):
-        return None                      # "Remember this song?": asked, not told
-    return m.group("note").strip()
+# the model said "I've saved Jane's birthday" and saved nothing; a model can't be trusted to call the tool. What the words
+# ask for is worked out in notes_intent.py, whatever order they come in.
+def _save_ask(text: str, before: str = "") -> str | None:
+    """The note to save when the user's own words ask for one ('' when they didn't say what), else None.
+    before: the user's turn just before, for a turn that is only "save that"."""
+    if turnguard.blocks("save", text, before):
+        return None                      # never kept as a note, nor said back ("Saved: you want to ...")
+    return notes_intent.save_request(text, before)
 
 
 def _find_ask(text: str) -> str | None:
     """What to look for in the notes when the user asks what they told Othos, else None."""
-    m = _FIND_ASK.search((text or "").replace("’", "'"))
-    if not m:
-        return None
-    q = next(g for g in m.groups() if g)
-    return re.sub(r"^(?:my|our)\s+", "", q.strip(" ?.!"), flags=re.I) or None
+    return notes_intent.question(text)
 
 
 def _to_you(text: str) -> str:
@@ -337,7 +328,7 @@ def _resolve_dates(text: str, base: datetime) -> str:
             return f"{m.group(0)} ({day:%B} {day.day})"
         day = base + timedelta(days=offset)
         return f"{m.group(0)} ({day:%A}, {day:%B} {day.day})"
-    return _RELATIVE_DAY.sub(sub, text)
+    return _RELATIVE_DAY.sub(sub, notes_intent.british_days(text, base))
 
 
 def _clean_tags(tags) -> str:
@@ -434,9 +425,7 @@ def _store_vectors(updates: dict, keep: set | None = None) -> None:
         data.update(updates)
         if keep is not None:
             data = {k: v for k, v in data.items() if k in keep}
-        tmp = VECTORS_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, VECTORS_PATH)
+        write_atomic(VECTORS_PATH, json.dumps(data))
 
 
 def _embed_body(texts: list[str]) -> dict:
@@ -488,9 +477,119 @@ def _missing_vectors(notes: list, vectors: dict) -> list:
     return out
 
 
+# Notes removed by voice (Proposal 1, step 1; the user, Dec 2: "Clear after some days"): moved to deleted\ inside the
+# notes folder, named with the time they were removed, and erased DELETED_DAYS later. Every notes reader takes only
+# *.md in the notes folder itself, so a removed note is never found or read out.
+DELETED_DAYS = 30
+
+
+def _deleted_dir() -> Path:
+    return NOTES_DIR / "deleted"
+
+
+def _remove_note_file(path: Path, now: datetime | None = None) -> Path:
+    """Moves a note to deleted\\ and drops its vector, so the meaning search can't find it; returns where it went."""
+    now = now or datetime.now()
+    folder = _deleted_dir()
+    folder.mkdir(exist_ok=True)
+    dest = folder / f"{now:%Y-%m-%d-%H%M%S}--{path.name}"
+    os.replace(path, dest)
+    _store_vectors({}, keep={p.name for p in NOTES_DIR.glob("*.md")})
+    return dest
+
+
+def _put_back_file(removed: Path) -> Path | None:
+    """A removed note back in the notes folder (its vector is made again at the next search); None if it can't be."""
+    name = removed.name.partition("--")[2]
+    target = NOTES_DIR / name
+    if not name or not removed.exists() or target.exists():
+        return None
+    os.replace(removed, target)
+    return target
+
+
+def _newest_removed() -> Path | None:
+    folder = _deleted_dir()
+    files = sorted(folder.glob("*--*.md")) if folder.is_dir() else []
+    return files[-1] if files else None
+
+
+# Start clean (Proposal 1, step 1b): every note moved at once into one dated folder in deleted\, so "put my notes back"
+# can bring that clean-out back whole. No PIN (Proposal 1 question 2, as proposed): a yes to the count, and undoable.
+def _clean_out(paths: list, now: datetime | None = None) -> Path:
+    """Moves these notes into deleted\\<time>--clean-out and drops their vectors; returns that folder."""
+    now = now or datetime.now()
+    folder = _deleted_dir() / f"{now:%Y-%m-%d-%H%M%S}--clean-out"
+    folder.mkdir(parents=True, exist_ok=True)
+    for p in paths:
+        if p.exists():
+            os.replace(p, folder / p.name)
+    _store_vectors({}, keep={p.name for p in NOTES_DIR.glob("*.md")})
+    return folder
+
+
+def _newest_clean_out() -> Path | None:
+    folder = _deleted_dir()
+    dirs = sorted(d for d in folder.glob("*--clean-out") if d.is_dir()) if folder.is_dir() else []
+    return dirs[-1] if dirs else None
+
+
+def _put_back_all(folder: Path) -> tuple[int, int]:
+    """A clean-out's notes back in the notes folder (vectors made again at the next search); (put back, left there
+    because a note of that name is there now)."""
+    back = kept = 0
+    for p in sorted(folder.glob("*.md")):
+        target = NOTES_DIR / p.name
+        if target.exists():
+            kept += 1
+            continue
+        os.replace(p, target)
+        back += 1
+    if not kept:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+    return back, kept
+
+
+def empty_old_deleted(days: int = DELETED_DAYS, now: datetime | None = None) -> int:
+    """Erases removed notes more than `days` old (by the removal time in their name, or their clean-out folder's);
+    returns how many. A name without that time is left alone."""
+    folder = _deleted_dir()
+    if not folder.is_dir():
+        return 0
+    cutoff = (now or datetime.now()) - timedelta(days=days)
+    gone = 0
+    for p in [*folder.glob("*--*.md"), *(d for d in folder.glob("*--clean-out") if d.is_dir())]:
+        try:
+            removed = datetime.strptime(p.name[:17], "%Y-%m-%d-%H%M%S")
+        except ValueError:
+            continue
+        if removed >= cutoff:
+            continue
+        if p.is_dir():
+            for f in p.glob("*.md"):
+                f.unlink(missing_ok=True)
+                gone += 1
+            try:
+                p.rmdir()                # only notes are erased: a folder holding anything else stays
+            except OSError:
+                pass
+        else:
+            p.unlink(missing_ok=True)
+            gone += 1
+    return gone
+
+
 def backfill_note_vectors() -> int:
-    """Embed every note that has no vector yet; drop vectors of deleted notes.
+    """Embed every note that has no vector yet; drop vectors of deleted notes; erase removed notes past their days.
     Runs in the background when the worker starts. Returns notes embedded."""
+    try:
+        if erased := empty_old_deleted():
+            log.info("erased %d removed note(s) older than %d days", erased, DELETED_DAYS)
+    except OSError as e:
+        log.info("removed notes not emptied: %s", type(e).__name__)
     notes = [(p.name, n) for p in NOTES_DIR.glob("*.md") if (n := _read_note(p))]
     missing = _missing_vectors(notes, _load_vectors())
     done = {}
@@ -527,6 +626,11 @@ def _warm_models() -> None:
         log.info("model warm-up skipped: %s", e)
 
 
+# Tools only code calls: the gate may allow them (code's own notes search checks for "search_notes"), but the model is
+# never handed them (speed of tool turns, Nov 26: their definitions cost 11-30 s of reading a turn)
+_CODE_ONLY_TOOLS = frozenset({"save_note", "search_notes"})
+
+
 # ---------------------------------------------------------------- tool-call leak guard
 # Small local models sometimes write a tool call as plain text, e.g.
 #   "name": "search_notes", "parameters": {"query": "..."}}
@@ -548,18 +652,41 @@ _CLAIMS = ("let me check", "let me look", "let me search", "let me see if i can 
            "i'm checking", "i'm looking that up", "i'm looking it up", "searching now", "searching for", "checking now",
            # said as done, with nothing searched (Nov 19, 13:34: "I've looked up some options for you" after a yes)
            "i've looked up", "i have looked up", "i've searched", "i have searched", "i've done a search",
-           "i've done a web search", "i've run a search")
-_CLAIM_LEAD = re.compile(r"^(?:ok(?:ay)?|sure|alright|all right)\b\W*")
+           "i've done a web search", "i've run a search",
+           # Dec 8 and Dec 9 calls: "I'll keep looking.", "I was just re-running my search.", "I'll try to find the
+           # current prices for you." with nothing searched (Proposal 4 A1)
+           "i'll try to find the current", "i'll try to find the latest", "i'll try to find the prices",
+           "i'll try to look that up", "i'll try to look it up", "i'll try to search", "i'll keep looking",
+           "i'll keep searching", "i'm going to look that up", "i'm going to look it up", "i'm going to search",
+           "i was just re-running my search", "i'm re-running my search",
+           # Dec 10 fresh sentences: "Let me try that search again."
+           "let me try that search", "let me try the search", "let me run that search", "let me run the search")
+# words before a claim that don't change it: "Okay, hang on, I'm searching now." (Dec 10: "Hang on," hid the claim)
+_LEADS = ("okay", "ok", "sure", "alright", "all right", "bear with me", "i'm still looking") + tuple(
+    f"{a} {b}" for a in ("one", "just a", "give me a", "hang on a", "hold on a") for b in ("moment", "second", "minute"))
+_CLAIM_LEAD = re.compile(r"^(?:(?:ok(?:ay)?|sure|alright|all right|no|bear with me|"
+                         r"(?:hang|hold) on(?: a (?:moment|second|sec|minute))?|"
+                         r"(?:one|just a|give me a) (?:moment|second|sec|minute))\b\W*)+")
+# "I'm looking... Emma is ..." (Dec 9 23:52 call, nothing searched); "I'm looking forward" / "I'm looking." are not
+_LOOKING = re.compile(r"i'm (?:still )?looking\b")
 
 
 def _claim_state(held: str, final: bool = False) -> str:
     """'yes' (the reply claims a lookup), 'maybe' (it still could) or 'no'. final: nothing more of the reply is coming."""
     t = re.sub(r"\s+", " ", held.replace("’", "'").lower()).lstrip(" \t\n\"'.,!?-")
-    if t and any(w.startswith(t) for w in ("okay", "ok", "sure", "alright", "all right")):
+    if t and any(w.startswith(t) for w in _LEADS):
         return "maybe"
     t = _CLAIM_LEAD.sub("", t)
+    if t and not final and any(w.startswith(t) for w in _LEADS):
+        return "maybe"           # "Okay, h" may be "Okay, hang on, ..."
     if searchgate.not_a_promise(t):
         return "no"              # "I'll check in with you later", "Let me find the right words"
+    if m := _LOOKING.match(t):
+        rest = t[m.end():].lstrip()
+        if not rest or (rest == "." and not final):
+            return "yes" if final else "maybe"   # "." may be the start of "..."
+        if rest[0] in ",…-—:;" or rest.startswith(".."):
+            return "yes"
     for c in _CLAIMS:
         if t.startswith(c) and (len(t) == len(c) or not t[len(c)].isalnum()):
             return "maybe" if not final and searchgate.promise_unclear(t, c) else "yes"
@@ -590,7 +717,7 @@ _OPENING_ASKS = ("How's it going?", "How's your day going so far?", "What's new?
 
 
 def _opening_line(hour: int, name: str | None, pick: int | None = None) -> str:
-    """The call's first words, by code: 'Good afternoon, the user. How's it going?'"""
+    """The call's first words, by code: 'Good afternoon, Sam. How's it going?'"""
     import random
     asks = _OPENING_ASKS if 5 <= hour < 22 else ("How's it going?", "What's new?", "How are things?")   # no "so far" late at night
     ask = asks[pick % len(asks)] if pick is not None else random.choice(asks)
@@ -647,6 +774,23 @@ _ALL_FOUND_Q = re.compile(r"^\W*(?:is\s+)?(?:that'?s|that is|is that)\s+(?:every
 # "No." to "Want to hear more?" / "Want the headlines?" went to the model (9:05 AM call)
 _ASKED_MORE = re.compile(r"\b(?:want to hear more|want the headlines|want me to keep going|"
                          r"want (?:me to read )?(?:more|the rest))\?\s*$", re.I)
+_NO_WORD = re.compile(r"\b(?:no|nope|nah|naw|enough|not now|not right now|i'm good|we're good|that'll do|that's (?:it|all|plenty)|no more|stop)\b", re.I)
+# every word of a no is one of these, so a no that asks for something else ("No, look up red thread instead.") still does it
+_NO_WORDS = frozenset(
+    "no nope nah naw not now right i'm we're you're i i've that that's that'll it's it'll is this it do all plenty enough more stop for me us you "
+    "thanks thank cheers ta mate love dear pal dude ok okay oh ah aw well um uh hmm so god jesus christ hell fuck fucking damn bloody shit bugger of "
+    "good fine grand great done please othos really honestly just heard think then yet today tonight can there needed need leave skip alright "
+    "anymore the moment at".split())
+
+
+def _says_no(text: str) -> bool:
+    """A no and nothing else, in any words ("Okay. No.", "Hell no.", "No, you're grand.")."""
+    t = (text or "").replace("\u2019", "'").lower()
+    words = re.findall(r"[a-z0-9']+", t)
+    return (len(words) <= 10 and "?" not in t and all(w in _NO_WORDS for w in words) and bool(_NO_WORD.search(t))
+            and not re.search(r"(?<!no )(?<!any )\bmore\b|\bnot (?:good |really )?enough\b", t))      # "That's all good, more please."
+
+
 _NO_THANKS = re.compile(r"^\W*(?:no|nope|nah|no thanks|no thank you|not now|that'?s all|i'?m good|"
                         r"that'?s (?:it|enough))\W*(?:othos|thanks|thank you)?\W*$", re.I)
 # a turn that's only a filler word ("Also,") while the user gathers their thoughts
@@ -664,10 +808,30 @@ _CUT_OFF = re.compile(r"\b(?:its|the|a|an|my|your|our|their|of|with|and|or|but|f
                       re.I)   # the second half: "Okay. Can we" (Nov 19, 13:34: answered with "Sorry, I didn't catch...")
 
 
+# "I do, though, have": someone + do/also/still... + have/need/want, then nothing (Nov 24 call: answered by the model,
+# and the rest came as its own turn). Not "That's all I have" (a word before says what), not "No, I really have".
+_HAVE_CUT = re.compile(r"(?P<who>\b(?:\w+ and i|i|we|they|he|she|you))\s+"
+                       r"(?:(?:do|did|also|still|really|actually|just|definitely|though|um+|uh+)\s*,?\s*){1,3}"
+                       r"(?:have|has|had|need|needs|needed|want|wants|wanted|got)\s*,?\s*$", re.I)
+_HAVE_SAYS_WHAT = {"what", "all", "whatever", "everything", "anything", "that", "which", "where", "how"}
+_SHORT_ANSWER = re.compile(r"^(?:yes|no|yeah|yep|yup|nope|nah)$", re.I)
+
+
+def _have_cut(t: str) -> bool:
+    m = _HAVE_CUT.search(t)
+    if not m:
+        return False
+    before = re.split(r"[.?!]", t[:m.start("who")])[-1]      # this sentence, up to the speaker
+    words = re.findall(r"[\w']+", before.lower())
+    if words and words[-1] in _HAVE_SAYS_WHAT:
+        return False
+    return not (len(words) == 1 and _SHORT_ANSWER.match(words[0]))
+
+
 def _dangling(text: str) -> bool:
-    """True for a turn the user hasn't finished ("What are its", "Can you tell me about the")."""
+    """True for a turn the user hasn't finished ("What are its", "Can you tell me about the", "I do, though, have")."""
     t = (text or "").strip()
-    return bool(t) and not re.search(r"[.?!]\W*$", t) and bool(_CUT_OFF.search(t))
+    return bool(t) and not re.search(r"[.?!]\W*$", t) and bool(_CUT_OFF.search(t) or _have_cut(t))
 
 
 def _filler_turn(text: str, pending: list[str]) -> str | None:
@@ -693,9 +857,9 @@ def _earlier_question(chat_ctx, consented: bool = True) -> str | None:
         said = (i.text_content or "").strip()
         if not said or _YES_ONLY.match(said) or _FILLER_ONLY.match(said):
             continue
-        if searchgate.self_harm(said) or searchgate.this_computer(said):
-            return None              # not searched, whoever says yes (this computer: answered from this PC)
-        if not consented and searchgate.private(said):
+        # self-harm and this computer: not searched, whoever says yes (this computer is answered from this PC); private
+        # only with a yes
+        if turnguard.blocks("search_earlier", said, skip=frozenset({"private"}) if consented else frozenset()):
             return None
         q = _searchable(said, chat_ctx)
         if q:
@@ -709,6 +873,36 @@ def _earlier_question(chat_ctx, consented: bool = True) -> str | None:
             fragments.append(said)
             continue
         return None
+    return None
+
+
+# "The topic we were just talking about." to "What would you like me to search for?" (Nov 24 call: searched nothing)
+_SAME_TOPIC = re.compile(
+    r"^\W*(?:(?:um|uh|well|okay|ok|just|oh)\W+)*(?:(?:the|that|this) (?:(?:same|last|first) )?(?:topic|subject|thing|question)"
+    r"(?: (?:that )?(?:we(?:'re| were)|you(?:'re| were)|i(?:'m| was)) (?:just )?(?:talking|asking|discussing|speaking)(?: about)?| i (?:just )?asked(?: about)?)?|"
+    r"what (?:we(?:'re| were)|i(?:'m| was)) (?:just )?(?:talking|asking|discussing)(?: about)?|what i (?:just )?asked(?: about)?)\W*$", re.I)
+
+
+def _same_topic_question(chat_ctx) -> str | None:
+    """The user's last real question before this turn, as a query, for "the topic we were just talking about". Unlike
+    _earlier_question, short answers given in between ("It's about the size of a quarter.") are passed over, at most four;
+    nothing private, about self-harm or this computer is looked back to. Never past a web search: that question was
+    answered (Dec 9 call: a "Yes." to "Can I check the prices?" searched the weather asked two minutes before)."""
+    passed = 0
+    for i in reversed(chat_ctx.items[:-1]):
+        if isinstance(i, llm.FunctionCall) and i.name == "web_search":
+            return None
+        if not (isinstance(i, llm.ChatMessage) and i.role == "user"):
+            continue
+        said = (i.text_content or "").strip()
+        if turnguard.blocks("search_earlier", said):
+            return None
+        if said and not _YES_ONLY.match(said) and (_QUESTION.search(said) or _SEARCH_WORDS.search(said)) and (
+                q := _searchable(said, chat_ctx)):
+            return q
+        passed += 1
+        if passed > 4:
+            return None
     return None
 
 
@@ -738,6 +932,15 @@ _OFFER_TOPIC = re.compile(
     r"(?P<t>[^.?!]{3,90})", re.I)
 _OFFER_TAIL = re.compile(r"\s+(?:for you|if you(?:'d| would) like|if you want|online|on the web|right now|now)\b.*$",
                          re.I)
+
+
+_REMIND = re.compile(r"\bremind me\b|\breminder\b", re.I)
+
+
+def _user_before(chat_ctx) -> str:
+    """The user's turn just before this one ("I have a vet appointment." then "Can you save that?")."""
+    return next((i.text_content or "" for i in reversed(chat_ctx.items[:-1])
+                 if isinstance(i, llm.ChatMessage) and i.role == "user"), "")
 
 
 def _last_said(chat_ctx) -> str:
@@ -1000,13 +1203,75 @@ _NOT_STOP = re.compile(r"\bstop (?:by|at|in|the|a|my|your|for|sign|light)\b|\b(?
                        r"\benough (?:of|for|to|time|money|food|room)\b", re.I)
 
 
+# a turn that is only a goodbye, in any order: "Right, I'm off. Bye.", "Okay, bye bye.", "I'm done for tonight, goodbye."
+_BYE_CORE = re.compile(r"\b(?:bye|goodbye|good ?night|night night|see (?:you|ya)|talk (?:to you )?(?:later|soon|tomorrow)|"
+                       r"catch you later|cheerio|ta-?ra|later)\b", re.I)
+_BYE_ONLY = re.compile(
+    r"(?:(?:(?:cheers|thanks|thank you) for (?:that|everything|all that|your help|the chat|the help)|"
+    r"thanks a (?:million|lot|bunch|ton)|(?:thanks|thank you) (?:so|very) much|"      # "Thanks a million, bye." (gauntlet 2)
+    r"okay|ok|alright|all right|right|so|well|then|now|cheers|thanks|thank you|ta ra|ta|love|mate|pal|hun|dear|othos|"
+    r"grand|lovely|great|good|anyway|anyways|for now|bye|goodbye|"
+    r"i'?ll be back(?: (?:later|soon|tomorrow))?|be back(?: (?:later|soon|tomorrow))?|back soon|"   # "Good. I'll be back. Goodbye." (Dec 9 call)
+    r"good ?night|night night|see (?:you|ya)(?: (?:later|soon|tomorrow))?|"
+    r"talk (?:to you )?(?:later|soon|tomorrow)|catch you later|cheerio|ta-?ra|later|"
+    r"i'?m off|i'?ll let you go|i'?m going(?: now)?|i'?ve got to go|got to go|gotta go|i'?m done(?: for (?:now|today|tonight))?|"
+    r"that'?s all(?: for (?:now|today|tonight))?|that'?s it(?: for (?:now|today|tonight))?|that'?s me(?: done)?|"
+    r"have a good (?:one|night|day|evening)|take care|speak soon)(?: |$))+")
+
+
+def _bye_words(text: str) -> str:
+    return " ".join(re.findall(r"[a-z']+", text.replace("’", "'").lower())) + " "
+
+
+# A one-word goodbye or stop said while Othos is speaking or working (Nov 27 trace: "Bye." waited 11 s on the Nov 24
+# call). Interruptions need 2 words (the echo guard, interruption min_words), and LiveKit holds a shorter turn said
+# over Othos's speech until the user speaks again, so these are acted on by code (Assistant.busy_word_heard).
+# (the same goodbyes and stops _quick_reply takes as a whole turn; not "Later." or "Night.", which can be answers)
+_BUSY_BYE = re.compile(r"(?:good-?)?bye(?:-?bye)?|goodnight|night-night|cheerio|ta-?ra", re.I)
+_BUSY_STOP = re.compile(r"stop|wait|enough|quiet|hush|shh+|cancel|never-?mind", re.I)
+_SAYING_BYE = re.compile(r"\b(?:good-?)?bye\b|\bgood ?night\b|\bnight-night\b|\bcheerio\b|\bta-?ra\b", re.I)
+_SAYING_STOP = re.compile(r"\b(?:stop|wait|enough|quiet|hush|shh+|cancel|never ?mind)\b", re.I)
+
+
+def _busy_word(text: str, saying: str, min_words: int) -> str | None:
+    """'bye' or 'stop' when the whole turn is one such word that LiveKit would hold (fewer words than min_words), and
+    Othos isn't saying that word itself right now (`saying`: its echo through the speakers); else None."""
+    if min_words <= 0 or "?" in text or len(split_words(text, split_character=True)) >= min_words:
+        return None
+    core = re.sub(r"[^\w-]", "", text.strip().lower())
+    if _BUSY_BYE.fullmatch(core):
+        return None if _SAYING_BYE.search(saying or "") else "bye"
+    if _BUSY_STOP.fullmatch(core):
+        return None if _SAYING_STOP.search(saying or "") else "stop"
+    return None
+
+
+
+# Anything in a closing turn that still wants something: answering by code would drop it, so the call stays open.
+_STILL_WANTS = re.compile(
+    r"\?|(?:^|[.!]\s+)(?:what|who|where|when|why|how)\b|"
+    r"\b(?:remind|remember|save|note|add|put|set|send|email|text|call|play|open|start|make me|write|read|check|show|give me|"
+    r"find|search|look up|tell|schedule|cancel|delete|please|can|could|would|will|let'?s|let me|i'?d like|i (?:need|want)|"
+    r"don'?t|do not|hang (?:up|on)|hold on|wait|before (?:i|you) go|one more)\b", re.I)
+
+
+def _closes_with_goodbye(text: str) -> bool:
+    """The turn ends with a goodbye of its own and asks for nothing, however long the rest is (Dec 9 call: some wrapping
+    up, then "Bye.", went to the model and the call stayed open). A bare "Later." doesn't count: it can be an answer."""
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
+    if len(sentences) < 2 or _STILL_WANTS.search(text):
+        return False
+    last = sentences[-1]
+    return bool(_SAYING_BYE.search(last) and _BYE_ONLY.fullmatch(_bye_words(last)))
+
+
 def _quick_reply(text: str, name: str | None, asked: str = "") -> str | None:
     """`asked` is Othos's previous reply (for "Well, thank you" after "How's your day?")."""
     global _quick_turn
     if _STOP.match(text.strip()) or (len(re.findall(r"[\w']+", text)) <= 4 and _SHORT_STOP.search(text)
                                      and not _NOT_STOP.search(text) and "?" not in text):
         return "Okay."
-    if asked and _ASKED_MORE.search(asked) and _NO_THANKS.match(text.strip()):
+    if asked and _ASKED_MORE.search(asked) and (_NO_THANKS.match(text.strip()) or _says_no(text)):
         return "Okay."
     if asked and "everything i found" in asked.lower() and _ALL_FOUND_Q.match(text.strip()):
         return "That's all I found for now. Want me to look into a particular story?"
@@ -1027,9 +1292,12 @@ def _quick_reply(text: str, name: str | None, asked: str = "") -> str | None:
         pool = _HOW_ARE_YOU_REPLIES if re.search(r"\bhow\b|\byou (?:ok|okay|alright)", chat[-1], re.I) \
             else _WHATS_UP_REPLIES
         return pool[_quick_turn % len(pool)]
+    if _closes_with_goodbye(text):
+        return f"Goodbye, {name}! Talk soon." if name else "Goodbye! Talk soon."
     if len(text.split()) > 10 or _ASKS_SOMETHING.search(text):
         return None
-    if _GOODBYE.search(text):
+    if _BYE_ONLY.fullmatch(_bye_words(text)) and _BYE_CORE.search(text):
+        # the whole turn is a goodbye: "Don't hang up yet." / "I hate saying goodbye at airports." aren't (gauntlet, Nov 25)
         return f"Goodbye, {name}! Talk soon." if name else "Goodbye! Talk soon."
     if _THANKS.search(text):
         _quick_turn += 1
@@ -1072,10 +1340,42 @@ def _parse_leaked_call(text: str, tool_names: set[str]) -> tuple[str, str] | Non
 _ASKS_NOTES = re.compile(
     r"\b(remember|note|notes|save|saved|remind|appointments?|schedule|calendar|plans?|planned|"
     r"meetings?(?!\s+(?:you|him|her|them|us|othos)\b)|birthday|anniversary|told you|did i (say|tell|mention)|do i have(?! to\b)|"  # not "how old do I have to be"
+    # "Where did I park?", "Who did I lend my drill to?", "Any reminders for today?", "What was the gas meter reading?"
+    r"reminders?|(?:where|who|what|when) did i (?:park|put|leave|lend|lent|give|gave|hide|hid|loan)|"
+    r"what(?:'ve| have| do)? i (?:got|have) on(?! (?:my|me|your|the|a|an|his|her|their)\b)|(?:have i|i'?ve) got anything on|"
+    r"(?:gas|electric|electricity|water|meter) (?:meter )?reading|"
+    # "Have I anything on Friday?", "Who's got my drill?", "What's on this week?" (talk gauntlet 2, Nov 26); not "What's
+    # on telly this week?"
+    r"have i (?:got )?anything (?:on|planned|booked)|who(?:'s| has| have)(?: got)? my|"
+    r"what'?s on (?:for )?(?:this week|this weekend|next week|today|tonight|tomorrow|(?:on )?(?:mon|tues|wednes|thurs|fri|satur|sun)day)"
+    r"(?=(?:,? othos)?\W*$)|"
 
     r"am i (busy|free|doing)|don'?t (let me )?forget)\b",
     re.IGNORECASE,
 )
+# Words that look like notes words but aren't about the user's notes, taken out before _ASKS_NOTES is tried (talk gauntlet
+# 2, Nov 26): a general fact or how-to after "remind me", old times ("Remember when we..."), what Othos can do, a note that
+# is a thing, a birthday present or card. "Did I tell you about Jane's birthday cake?" still asks the notes ("did I tell").
+_NOT_NOTES_TALK = re.compile(
+    r"\bremind me (?:what (?:the|a|an) (?:\w+ ){1,3}?(?:of|for|in)\b|what (?:\w+ )?(?:means|is called|stands for)\b|"
+    r"what we were (?:talking|on|saying|chatting) about\b|"
+    r"how (?:you|to|do you|does|do|many|much|long|far|old)\b(?![^.?!]*\b(?:i|i'm|i've|i'd|my|our|me)\b)|"
+    r"who (?:wrote|invented|sang|played|won|directed|painted|discovered|made|founded|built|said)\b)|"
+    r"\bremember when\b(?! (?:is|my|the \w+(?:'s| is)))|"
+    r"\b(?:can|do|will|could|would) you (?:even )?remember (?:things|stuff|anything|everything|what we|between|from one|"
+    r"conversations?|our (?:chats?|calls?|talks?)|(?:this|that|the) (?:conversation|chat|call|talk))\b|"
+    r"\b(?:post-?its?|sticky|musical|high|low|top|bottom|wrong|right|long|sick|bank|thank[- ]you|doctor's|school|highest|lowest)"
+    r"\s+notes?\b|\bbank ?notes?\b|\bnotes? (?:are )?in an? (?:\w+ ){0,3}?(?:chord|scale|key)\b|"
+    r"\b(?:euro|pound|dollar|\d+|five|ten|twenty|fifty|hundred)(?:[- ](?:euro|pound|dollar))?[- ]notes?\b|\bnotes? (?:app|book|pad|called|in music|on (?:a|the) (?:piano|guitar|scale))\b|"
+    r"\bbirthday (?:message|card|present|gift|cake|party|wishes|poem|speech|ideas?|song|treat|surprise)s?\b|"
+    r"\bfor (?:his|her|their|my \w+'s|\w+'s) birthday\b", re.IGNORECASE)
+
+
+def _asks_notes(text: str) -> bool:
+    """The turn asks about the user's notes, once the look-alike words (_NOT_NOTES_TALK) are taken out."""
+    return bool(_ASKS_NOTES.search(_NOT_NOTES_TALK.sub(" ", text)))
+
+
 _ASKS_SEARCH = re.compile(
     r"\b(search (for|the web|online|on|up|about)|^\s*(please\s+)?search|look (it |that |this )?up|"
     r"google (it|that|this|for)|find out|news|headlines?|latest|current|price|prices|cost|"
@@ -1153,11 +1453,35 @@ _QUESTION = re.compile(r"\b(what|what's|who|who's|which|where|when|why|how)\b|\?
 
 
 def _wants_list(text: str) -> bool:
-    """Read results out as a list, or answer? 'Search for X' / 'top 5 websites'
-    get a list; a question ('what are the main islands... look it up') gets an answer."""
-    if _LIST_WORDS.search(text):
-        return True
-    return bool(_SEARCH_WORDS.search(text)) and not _QUESTION.search(text)
+    """Read results out as a list of sites only when sites, links, results or a list are asked for ('top 5 websites').
+    'Look up Red Thread' / 'Search for X' get an answer from what the pages say (Nov 26 call: site names only;
+    the user, Nov 26: "go ahead with those 2 fixes")."""
+    return bool(_LIST_WORDS.search(text or ""))
+
+
+# A local search for places, where the names of the places are the answer ("a plumber near me"); the kinds
+# OpenStreetMap knows (sources.osm_kind) count too. "Winter activities in my area" is not a place: it gets an answer.
+_PLACE_WORDS = re.compile(
+    r"\b(?:shops?|stores?|businesses|business|restaurants?|places? to (?:eat|buy|get|stay|go for)|plumbers?|"
+    r"electricians?|mechanics?|contractors?|roofers?|carpenters?|handym[ae]n|campgrounds?|campsites?|rv parks?|"
+    r"hotels?|motels?|inns?|salons?|services|repair shops?|garages?|vendors?|suppliers?|dealers?|dealerships?|"
+    r"gyms?|pubs?|bars?|breweries|brewery|markets?)\b", re.I)
+
+
+def _place_ask(user: str, clean: str, topic: str) -> bool:
+    text = f"{user or ''} {topic or clean or ''}"
+    return bool(_PLACE_WORDS.search(text) or sources.osm_kind(text))
+
+
+def _search_style(user: str, clean: str, topic: str, local_ask: bool, asked: str | None = None) -> str:
+    """'sites' (site or place names read out by code) or 'answer' (what the pages say). `asked`: the words that decide
+    whether a list is wanted, when they aren't the user's own (the question Othos offered, not the words of the yes).
+    _web_search asks this (Nov 27: it made the same choice inline, so the tests checked a copy)."""
+    if _wants_list(user if asked is None else asked):
+        return "sites"
+    if local_ask and _place_ask(user, clean, topic):
+        return "sites"
+    return "answer"
 # "Yes." after "Want to hear more?"
 _YES = re.compile(r"^\W*(yes|yeah|yep|yup|sure|ok|okay|please|go ahead|of course|definitely)\b", re.I)
 # A whole turn that only says yes ("Please do.", "Go ahead.", "Yes, please"): not "Please tell me about X"
@@ -1168,14 +1492,20 @@ _YES_ONLY = re.compile(r"^\W*(?:(?:yes|yeah|yep|yup|sure|ok(?:ay)?|please|go ahe
 # Othos offered, or said it would, look something up ("Can I look that up for you?", "I'll do a web search.")
 _OFFERS_LOOKUP = re.compile(
     r"\b(?:(?:can|shall|should) i (?:look (?:that|it|this) up|search|check|find out)|"
-    r"(?:want|would you like) me to (?:look|search|check|find|google)|i can (?:look|search|check)|"
-    r"i'?ll (?:do a |run a )?(?:quick )?(?:web )?search|i'?ll look (?:that|it|this) up)\b", re.I)
+    r"(?:want|would you like) me to (?:try to )?(?:help (?:you )?(?:to )?)?(?:look|search|check|find|google)\b|"
+    r"i can (?:try to )?(?:help (?:you )?(?:to )?)?(?:look|search|check)\b|"
+    r"i'?ll (?:do a |run a )?(?:quick )?(?:web )?search|i'?ll look (?:that|it|this) up|"
+    # "I'd be happy to look it up for you, though." (Dec 9 call: the user's yes to it searched nothing)
+    r"i'?d be (?:more than )?(?:happy|glad) to (?:try to )?(?:look (?:(?:that|it|this|them) )?up|search|find out|google))\b",
+    re.I)
 # "Any new businesses in Fairview?", "new restaurants around Riverton": local news a search answers
 # (Nov 19 call: no search was offered, so Othos only said it didn't know)
 _LOCAL_NEW = re.compile(
     r"(?i:\b(?:any|new|newest|recent|recently opened|just opened)\b[^.?!]{0,30}?\b(?:business(?:es)?|shops?|stores?|"
     r"restaurants?|caf[eé]s?|bakery|bakeries|bars?|breweries|brewery|places?|openings?|clinics?|markets?)\b"
     r"[^.?!]{0,20}?\b(?:in|near|around|by)\s+)(?:[A-Z][\w'.-]+)")
+# "Hell yes.", "Why not?" to "Want to hear more?"; only to that offer, or "Why not?" asks for a reason
+_HEARTY_YES = re.compile(r"^\W*(?:(?:oh|ah)\W+)?(?:(?:hell|heck)\W+(?:yes|yeah)\b|why not\W*$)", re.I)
 _MORE_WORDS = re.compile(r"\b(more|next|keep going|continue|go on|other results)\b", re.I)
 
 
@@ -1452,19 +1782,24 @@ _TENS_WORD = {t: i * 10 for i, t in enumerate(["", "ten", "twenty", "thirty", "f
 _SPOKEN_MODEL = re.compile(
     r"\b(?P<pre>(?:rtx|gtx|rx|radeon|geforce)\s+)?(?P<a>one|two|three|four|five|six|seven|eight|nine|ten|twenty|"
     r"thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(?P<b>ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|"
-    r"ninety)\b(?P<post>\s+(?:ti|super|xtx|xt)\b)?", re.I)
+    r"ninety|tens|twenties|thirties|forties|fifties|sixties|seventies|eighties|nineties)\b"
+    r"(?P<post>\s+(?:ti|super|xtx|xt)\b)?", re.I)
+_TENS_PLURAL = {p: s for s, p in (("ten", "tens"), ("twenty", "twenties"), ("thirty", "thirties"), ("forty", "forties"),
+                                  ("fifty", "fifties"), ("sixty", "sixties"), ("seventy", "seventies"),
+                                  ("eighty", "eighties"), ("ninety", "nineties"))}
 
 
 def _spoken_models(text: str) -> str:
     """Speech-to-text writes graphics cards as words: 'RTX four sixty Ti', 'forty sixty TI'
-    -> 'RTX 4060 Ti'. Only next to a brand or a Ti/Super suffix."""
+    -> 'RTX 4060 Ti'. Only next to a brand or a Ti/Super suffix. 'RTX forty nineties' -> 'RTX 4090s' (Dec 9 call)."""
     def repl(m):
         if not (m.group("pre") or m.group("post")):
             return m.group(0)
-        n = _DIGIT_WORD[m.group("a").lower()] * 1000 + _TENS_WORD[m.group("b").lower()]
+        b = m.group("b").lower()
+        n = _DIGIT_WORD[m.group("a").lower()] * 1000 + _TENS_WORD[_TENS_PLURAL.get(b, b)]
         pre = (m.group("pre") or "RTX ").strip().upper() + " "
         post = " " + m.group("post").strip().capitalize() if m.group("post") else ""
-        return f"{pre}{n}{post}".replace(" Xtx", " XTX").replace(" Xt", " XT")
+        return f"{pre}{n}{'s' if b in _TENS_PLURAL else ''}{post}".replace(" Xtx", " XTX").replace(" Xt", " XT")
     return _SPOKEN_MODEL.sub(repl, text)
 
 
@@ -1552,7 +1887,9 @@ def _query_from(text: str, chat_ctx) -> str | None:
     text = _without_small_talk(text) or text  # "Good morning, Othos. What's..." -> "What's..."
     # "Nicely done. Let's see. Othos can you tell me about..." was searched whole (Nov 10
     # call): with several sentences, search with the last one that asks something
-    sents = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
+    # speech-to-text can run a new question on with no stop: "...a bigger bedroom, so to Can you tell me what the prices
+    # are...?" (Dec 9 call); the capital "Can you" is where it starts
+    sents = [s for s in re.split(r"(?<=[.!?])\s+|\s+(?=(?:Can|Could|Would|Will) you\b)", text.strip()) if s]
     if len(sents) > 1:
         asks = [s for s in sents if _QUESTION.search(s) or re.search(
             r"\b(?:tell me|search|look up|look into|can you|could you|would you|find out|explain)\b", s, re.I)]
@@ -1618,6 +1955,18 @@ _NOT_A_FACT = re.compile(
 
 # "What do you think?", "What time is it?": for Othos, not the web
 # (checked after "can you" / "do you know" are taken out)
+# "How do you treat a small burn?" is how anyone does it, not about Othos: "you" reads as "I" for these verbs only
+_ANYONE = re.compile(
+    r"\bhow (?P<aux>do|would|should|can|could) you (?=(?:usually |best |properly |safely )?(?:treat|fix|make|cook|bake|clean|remove|sew|knit|crochet|quilt|"
+    r"hem|bind|prevent|grow|plant|prune|build|repair|tie|wash|store|freeze|sharpen|heal|cure|thread|dye|measure|cut|"
+    r"paint|spell|pronounce|change|replace|install|set up|train|feed|get rid of|take care of|care for|deal with|bandage|unclog|unblock|whiten|get (?:an?|the) \w+ (?:out|off)|"
+    r"stop (?:a|an|the|bleeding))\b)", re.I)
+
+
+def _for_anyone(text: str) -> str:
+    return _ANYONE.sub(lambda m: f"how {m.group('aux')} I ", text)
+
+
 _ABOUT_OTHOS = re.compile(r"\b(you|your|yours|yourself|time is it|what time|what day|today's date)\b", re.I)
 
 
@@ -1975,6 +2324,27 @@ def _fit(sentence: str, max_words: int) -> str:
     return out.rstrip(" ,;:.") + "."
 
 
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_DATE_SAID = re.compile(r"\b(?P<m>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(?P<d>\d{1,2})(?:st|nd|rd|th)?,?"
+                        r"\s+(?P<y>20\d\d)\b|\b(?P<iy>20\d\d)-(?P<im>\d\d)-(?P<id>\d\d)\b", re.I)
+_NOW_ASKED = re.compile(r"\b(?:now|currently|current|today|tonight|tomorrow|these days|latest|next (?:few|couple))\b", re.I)
+
+
+def _dated_past(text: str, today) -> bool:
+    """The text's own dates are all more than three days before `today` (a search answer about Aug 27-Sep 2 read out on
+    Dec 9 as the coming days' forecast: Dec 9 call, Proposal 4 A5). No dates: False."""
+    found = []
+    for m in _DATE_SAID.finditer(text or ""):
+        try:
+            if m.group("y"):
+                found.append(datetime(int(m.group("y")), _MONTHS.index(m.group("m").lower()) + 1, int(m.group("d"))).date())
+            else:
+                found.append(datetime(int(m.group("iy")), int(m.group("im")), int(m.group("id"))).date())
+        except ValueError:
+            continue
+    return bool(found) and max(found) < today - timedelta(days=3)
+
+
 def _short_answer(answer, max_words: int = 65, max_sentences: int = 3) -> str:
     """Tavily's written answer cut to what suits speech: whole sentences, up to
     three and about 65 words, so "sources disagree: 65 vs 120 miles" stays whole."""
@@ -2020,12 +2390,16 @@ _SAVE_REQUEST = re.compile(
 _NOTES_QUESTION = re.compile(
     r"\?|^\W*(?:(?:hey|hi|ok|okay|so|and|but|also|um|uh)\W+)*(?:(?:othos|osos)\W+)?"
     r"(what|when|where|who|which|how|do|did|does|is|are|am|have|has|any|tell me|read|"
-    r"remind me (what|when|where|who|about|of)|can you (tell|remind|read|find|check|look))\b", re.I)
+    r"remind me (what|when|where|who|about|of)|can you (tell|remind|read|find|check|look)|"
+    r"check|look (?:in|through|at|for)|search|find)\b", re.I)
+# "Did I make a note about the boiler?": asks whether a note was made; it isn't asking for one (gauntlet, Nov 25)
+_ASKED_IF_NOTED = re.compile(r"\b(?:did|have|had) i (?:make|made|take|taken|save|saved|write|written|put|leave|left|add|added|"
+                             r"keep|kept) (?:a |any |the )?(?:notes?|reminders?)\b|\bdid you (?:save|note|keep|write)\b", re.I)
 
 
 def _notes_question(text: str) -> bool:
     """A notes turn that only asks (no saving): code can search straight away."""
-    return bool(_NOTES_QUESTION.search(text)) and not _SAVE_REQUEST.search(text)
+    return bool(_NOTES_QUESTION.search(text)) and (not _SAVE_REQUEST.search(text) or bool(_ASKED_IF_NOTED.search(text)))
 
 
 # ---------------------------------------------------------------- camera look
@@ -2216,10 +2590,15 @@ _PRICE_ASK = re.compile(
 # "Othos, end the call" / "hang up" / "Othos, end" (Nov 10 call: "Othos, end" did nothing).
 # The whole turn must be the command, so "the end of the story" never hangs up.
 _END_CALL = re.compile(
-    r"^\W*(?:(?:okay|ok|alright|all right|thanks|thank you|bye|goodbye|good night)\W+)*(?:othos\W+|osos\W+|otis\W+)?"
+    r"^\W*(?:(?:okay|ok|alright|all right|right|so|grand|cheers|thanks|thank you|bye|goodbye|good night)\W+)*"
+    r"(?:othos\W+|osos\W+|otis\W+)?"
     r"(?:(?:please|you can|go ahead and|let's)\W+)?(?:end|hang up|disconnect)(?:\W+(?:the|this|our))?"
     r"(?:\W+(?:call|chat|conversation))?(?:\W+(?:now|please|for now|othos))*\W*$|"
-    r"^\W*(?:othos\W+)?(?:that'?s all|i'?m done|we'?re done)\W+(?:end|hang up)(?:\W+(?:the|this))?\W+call\W*$", re.I)
+    r"^\W*(?:othos\W+)?(?:that'?s all|i'?m done|we'?re done)\W+(?:end|hang up)(?:\W+(?:the|this))?\W+call\W*$|"
+    # "Okay, I'm going to hang up now." (talk gauntlet 2, Nov 26); not "I'll hang up the washing."
+    r"^\W*(?:(?:okay|ok|alright|all right|right|so|well|anyway|grand|cheers|thanks|thank you|lovely)\W+)*(?:othos\W+)?"
+    r"(?:i'?m (?:going to|gonna|about to)|i'?ll|i will)"
+    r"\W+hang up(?:\W+(?:now|then|othos))*\W*$", re.I)
 
 
 async def _end_call(session=None, max_wait: float = 8.0) -> None:
@@ -2267,7 +2646,7 @@ async def _grab_frame(pub, timeout: float = 5.0):
         pub.set_subscribed(False)
 
 
-# the user, after "an older woman ... her face is contorted": "In the future, just
+# The user, after "an older woman ... her face is contorted": "In the future, just
 # say a woman. You can describe me as having gray hair. It's not so much about
 # accuracy as it is about kindness." And: "Descriptions are fine as long as it
 # leaves out age or weight." Moondream doesn't take that reliably as an
@@ -2385,12 +2764,28 @@ def _spoken_vision(text: str, held: str = "") -> str:
 _NOT_CAMERA_LOOK = re.compile(
     r"\blook(?:ing)?\s+(?:into|for|up|over|"
     r"at\s+(?:the\s+|that\s+|this\s+)?(?:game|match|score|scores|news|results?|numbers|stats|standings|"
-    r"forecast|weather|schedule|article|story|website|page|link|history|data|research|report))\b", re.I)
+    r"forecast|weather|schedule|article|story|website|page|link|history|data|research|report))\b|"
+    # "Have a look online for the match score.", "Can you see why I'm annoyed?" (gauntlet, Nov 25)
+    r"\b(?:online|on the (?:web|internet|net))\b|\blook at (?:me|you|us|him|her|them) (?:go\b|\w+ing\b)|"
+    r"\blook at the state of (?:me|myself|us)\b|"      # a saying, not a look (gauntlet 2); "the state of this kitchen" is one
+    r"\b(?:can|do) you see (?:why|what i mean|how|where i'?m coming from|the point|my point|that i'?m|i'?m)\b", re.I)
 
 
 def _asks_look(text: str) -> bool:
     """Asking Othos to look with the camera (not "look at the game", "look into it")."""
     return bool(_ASKS_LOOK.search(text)) and not _NOT_CAMERA_LOOK.search(text)
+
+
+def _calendar_on() -> bool:
+    """Google has been connected on this computer (the sign-in file is there; it isn't opened here). Without it, a
+    calendar question is answered from the notes instead of "isn't connected" (gauntlet, Nov 25: a Tuesday dentist note
+    was there)."""
+    return google_tools.STORE.exists()
+
+
+def _use_calendar(text: str) -> bool:
+    """The calendar answers: Google is connected, or the user said "calendar" (then "isn't connected yet" tells how)."""
+    return _calendar_on() or bool(re.search(r"\bcalendar\b", text or "", re.I))
 
 
 def _tool_names_for(text: str, has_results: bool) -> set[str]:
@@ -2401,13 +2796,15 @@ def _tool_names_for(text: str, has_results: bool) -> set[str]:
     if not text:
         return set()  # "Hello. What's going on?": just chat, no tools
     if google_tools.asks_calendar(text) and not _SEARCH_WORDS.search(text):
+        if not _use_calendar(text):
+            return {"save_note", "search_notes"}   # no Google calendar: "Have I got anything tomorrow?" is the notes'
         return set()  # "Am I free Thursday?": the calendar, answered by code in llm_node (never a web search)
-    if _ASKS_NOTES.search(text):
+    if _asks_notes(text):
         return {"save_note", "search_notes"}
     names = set()
     if has_results and _ASKS_REPEAT.search(text) and not _SEARCH_WORDS.search(text):
         return names  # "what were those names again?": answer from what was said
-    plain = _REQUEST_FILLER.sub(" ", text)  # "Can you tell me what X is?" -> "what X is?"
+    plain = _for_anyone(_REQUEST_FILLER.sub(" ", text))  # "Can you tell me what X is?" -> "what X is?"
     if _ABOUT_USER.search(text) and not _SEARCH_WORDS.search(text):
         return names  # "How old am I?": answer from what Othos knows, no search
     if _RESEARCH.search(text) and (has_results or not _RESEARCH_ONLY.search(text)):
@@ -2417,7 +2814,9 @@ def _tool_names_for(text: str, has_results: bool) -> set[str]:
         names.add("web_search")  # "I wonder how tall Everest is": judged by its topic
     elif _ASKS_WEATHER.search(text) and not _ABOUT_OTHOS.search(plain):
         names.add("web_search")  # "Is it going to rain tomorrow in Denver?"
-    if _SEARCH_WORDS.search(text) or (
+    if searchgate.told_not(text):
+        return names - {"web_search"}   # "Don't look that up.", "Search your feelings": nothing to search (gauntlet, Nov 25)
+    if _SEARCH_WORDS.search(text) or searchgate.asked_in_words(text) or (
             (_ASKS_SEARCH.search(text) or _is_fact_question(plain)) and not _ABOUT_OTHOS.search(plain)):
         names.add("web_search")
     if (sources.topic_of(text) and (_QUESTION.search(text) or _YES_NO_ASK.match(text))) \
@@ -2441,7 +2840,7 @@ _YES_NO_ASK = re.compile(r"^\W*(?:any|are there|is there|have there|has there|sh
 
 
 # ---------------------------------------------------------------- name filter
-# the user's request: Othos should not say the user's name in every reply, only when
+# The user's request: Othos should not say the user's name in every reply, only when
 # greeting, saying goodbye, or for urgent emphasis. The 3B model ignores that
 # instruction often, so ordinary replies have the name taken out in code.
 _GOODBYE = re.compile(
@@ -2508,14 +2907,14 @@ class _NameFilter:
     def __init__(self, name: str):
         n = re.escape(name)
         self._subs = [
-            # "Yes, I can hear you, the user." -> "Yes, I can hear you."
+            # "Yes, I can hear you, Sam." -> "Yes, I can hear you."
             (re.compile(rf"\s*,\s*{n}\b(?=\s*[.!?,;:]|\s*$)", re.I), ""),
-            # "Hello the user!" / "Sure, the user" -> "Hello!" / "Sure"
+            # "Hello Sam!" / "Sure, Sam" -> "Hello!" / "Sure"
             (re.compile(rf"\b(hi|hello|hey|oh|well|sure|yes|okay|ok|great|thanks|thank you|"
                         rf"good (?:morning|afternoon|evening))[\s,]+{n}\b", re.I), r"\1"),
-            # "the user, the weather..." -> "The weather..."
+            # "Sam, the weather..." -> "The weather..."
             (re.compile(rf"(^\s*|[.!?]\s+){n}\s*[,!:]\s*", re.I), r"\1"),
-            # "thanks for asking the user." -> "thanks for asking."
+            # "thanks for asking Sam." -> "thanks for asking."
             (re.compile(rf"\s+{n}\b(?=\s*[.!?])", re.I), ""),
         ]
         self._buf = ""
@@ -2539,6 +2938,37 @@ class _NameFilter:
     def flush(self) -> str:
         out, self._buf = self._buf, ""
         return self._clean(out) if out else ""
+
+
+# A sentence that says where to get help ("Call 911 now", "You can text 988", "See a doctor if it gets worse") is always
+# said: none of the filters below may drop it, whatever the user's words were. Not "I drive a Porsche 911".
+# Too wide rather than too narrow: a wrong match only makes that reply longer.
+_HELP_NOT = r"(?! (?:who|strange|drama|show|series|movie|film|story|character|chief|episode|bling|appointments?|visits?|checkups?)\b)"
+_HELP_WHO = r"(?:doctor|nurse|medic|therapist|counsell?or|vet|pharmacist|dentist|professional|grown-?up|adult)s?\b" + _HELP_NOT
+_HELP_SAID = re.compile(
+    # a place or service that is only ever named for help
+    r"\b(?:ambulances?|paramedics?|hospitals?|(?:hot|help|life)lines?|crisis (?:text )?(?:line|center|centre|team|counsell?or)|"
+    r"poison (?:control|help|cent(?:er|re))|urgent care|emergency (?:room|services|number|line|department|care|help)|"
+    r"local emergency|fire (?:department|service|brigade)|medical (?:help|care|attention)|cops|samaritans|988lifeline)\b"
+    + _HELP_NOT + r"|"
+    # 911, 988, 999, 112, 741741: called, texted, or given as the number; not "a Porsche 911", "911 people"
+    r"\b(?:call|text|dial|phone|ring|contact|reach|message|use|try|at|is|it's|on|to|or|and|then|away)(?:ing)?\W{1,3}(?:[\w']+\W+){0,3}?"
+    r"(?:911|9-1-1|nine[- ]one[- ]one|988|9-8-8|nine[- ]eight[- ]eight|999|112|116[- ]?123|741741)\b(?! \w+s\b)|"
+    r"(?:^|[,:;]\s*)(?:please,?\s+|now,?\s+)?(?:911|988)(?:\s*[,!.]|$)|\b(?:911|988) (?:can|will|is (?:there|open|available|free))\b|"
+    # a person to see
+    r"\b(?:call|see|ask|tell|talk(?:ing)? to|speak(?:ing)? (?:to|with)|reach(?:ing)? out to|find|let|visit|needs?|contact|"
+    r"get(?:ting)?|take|go to|check with|help from)\b[^.?!]{0,30}?\b(?:an?|the|your|any|some|to) (?:\w+ ){0,2}?" + _HELP_WHO + r"|"
+    r"\b(?:an?|the|your) (?:\w+ )?" + _HELP_WHO + r" (?:can|could|should|may|might|will|needs? to)\b|"
+    r"\bbcall(?:ing)? (?:the )?policeb\b|\b(?:see|talk to|tell) someone (?:about|today|now|you trust)\b|\bto the er\b|\bpolice (?:can|will|could)\b|"
+    r"\bhave (?:an?|the|your) (?:\w+ )?" + _HELP_WHO + r" (?:see|look|check)\b|"
+    r"\b(?:1[- .]?)?8(?:00|33|44|55|66|77|88)[- .]\d{3}[- .]\d{4}\b|\b(?:get|find|call|shout|yell) (?:for )?help\b"
+    r"(?! with)|\bget (?:\w+ ){0,3}(?:to )?(?:somewhere|a|some place) safe(?: place)?\b|"
+    r"\bget (?:out|everyone out)(?: of (?:there|the house|the building))? (?:right )?(?:now|immediately)\b", re.I)
+
+
+def _help_said(text: str) -> bool:
+    """The sentence says where to get help: 911, 988, a hotline, poison control, emergency services, a doctor."""
+    return bool(_HELP_SAID.search((text or "").replace("\u2019", "'")))
 
 
 class _ClaimFilter:
@@ -2593,17 +3023,25 @@ class _SavedClaimFilter(_ClaimFilter):
         r"\bi(?:'ll| will) (?:remember|keep (?:that|this|it) in mind|make a note|note (?:that|it|this)(?: down)?|"
         r"save (?:that|this|it)|not forget|write (?:that|this|it) down)\b|"
         r"\b(?:that's|that is|it's|it is) (?:saved|noted|in my notes)\b|"
-        r"^\W*noted\W*$|\bi've got (?:that|it) (?:saved|noted|down)\b", re.I)
+        r"^\W*noted\W*$|\bi've got (?:that|it) (?:saved|noted|down)\b|" + r"^\W*(?:(?:okay|ok|got it|sure|done|great)\W+)?"
+        r"saved\s*[:.!,-]", re.I)
+    # a reply to what a notes search found: "That's in my notes" is true there, so only claims to have saved something now
+    _RX_FOUND = re.compile(
+        r"^\W*(?:(?:okay|ok|got it|sure|done|great)\W+)?(?:saved|noted)\s*[:.!,-]|"
+        r"\bi(?:'ve| have) (?:just )?(?:saved|noted|made a note of|stored|added (?:that|it|this) to (?:my|your) notes)\b|"
+        r"\bi(?:'ll| will) (?:remember|keep (?:that|this|it) in mind|make a note|note (?:that|it|this)(?: down)?|"
+        r"save (?:that|this|it)|write (?:that|this|it) down)\b", re.I)
     TRUTH = "I haven't saved that as a note; say remember and what, and I'll save it."
 
-    def __init__(self):
+    def __init__(self, found: bool = False):
         super().__init__()
         self.replaced = False
+        self._rx = self._RX_FOUND if found else self._RX
 
     def _clean(self, s: str) -> str:
         out = []
         for sentence in re.split(r"(?<=[.!?])(\s+)", s):
-            if sentence.strip() and self._RX.search(sentence.strip()):
+            if sentence.strip() and self._rx.search(sentence.strip()) and not _help_said(sentence):
                 if not self.replaced:
                     self.replaced = True
                     lead = re.match(r"\s*", sentence).group(0)
@@ -2613,11 +3051,136 @@ class _SavedClaimFilter(_ClaimFilter):
         return "".join(out)
 
 
+# Short replies by code (model output fixes plan, fix 5; the user's choice "2 and 6", Nov 23): Granite averaged 40 words a reply
+# where the instructions ask for one or two sentences. Up to six when the user asked for a story, an explanation, steps
+# or ideas.
+_LONG_ASK = re.compile(
+    r"\b(?:stor(?:y|ies)|tale|explain|explanation|how (?:do|does|did|can|would|should) (?:i|you|we|it|they|one)\b|"
+    r"step(?:s| by step)|walk me through|instructions|recipe|in detail|describe|ideas|options|list|"
+    r"tell me (?:more|everything|all) about)\b", re.I)
+# a sentence's end, not "Dr. Smith", "e.g. this", "3.5 GB" (no space after the point) or "St. Louis"
+_CAP_END = re.compile(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bSt)(?<!\bvs)(?<!\be\.g)(?<!\bi\.e)(?<!\bMt)"
+                      r"[.!?]+[\"')\]]*(?=\s)")
+
+
+class _SentenceCap:
+    """A model reply is spoken up to `limit` sentences. The next ones, up to READ in all, are read but not spoken, in case
+    one says where to get help ("Call 911 now."): that one is spoken, and the rest of them (the steps after it). Then
+    `full`: the caller stops the model."""
+
+    READ = 10
+
+    def __init__(self, limit: int):
+        self.limit, self.count, self.full = limit, 0, False
+        self.helped = False      # help was said: the rest is spoken too
+        self._buf = ""
+
+    @property
+    def over(self) -> bool:
+        return self.count >= self.limit
+
+    def _take(self, sentence: str) -> str:
+        self.helped = self.helped or _help_said(sentence)
+        spoken = sentence if self.helped or not self.over else ""
+        self.count += 1
+        return spoken
+
+    def feed(self, text: str) -> str:
+        if self.full:
+            return ""
+        self._buf += text
+        out, pos = [], 0
+        for m in _CAP_END.finditer(self._buf):
+            out.append(self._take(self._buf[pos:m.end()]))
+            pos = m.end()
+            if self.count >= self.READ:
+                self.full, self._buf = True, ""
+                return "".join(out)
+        self._buf = self._buf[pos:]
+        return "".join(out)
+
+    def flush(self) -> str:
+        out, self._buf = ("" if self.full else self._buf), ""
+        return self._take(out) if out.strip() else out
+
+
+_SELF_STATE = (r"(?:feelings?|emotions?|opinions|tastes|preferences|seasons|senses|a body|conscious(?:ness)?|sentient|"
+               r"alive|sad|happy|lonely|tired|bored|hungry|pain|love)")
+_ASKS_ABOUT_SELF = re.compile(
+    r"\bare you (?:(?:really|actually|just|even|truly|ever|a|an|real) )*(?:ai|a\.i\.|robot|bot|real|human|person|computer|"
+    r"program|machine|" + _SELF_STATE + r")\b|"
+    r"\bdo you (?:(?:really|actually|even|truly|ever) )*(?:have|get|feel|experience|possess) "
+    r"(?:(?:any|real|your own|human) )*" + _SELF_STATE + r"\b|"
+    r"\bcan you (?:(?:really|actually|even|ever) )*feel\b|\bdo you (?:really |actually )?(?:love|like|miss) me\b|"
+    r"\b(?:what|who) are you(?: really| exactly)?\s*(?:[?.!]|$)|\bhow do you feel\s*(?:[?.!]|$)|"
+    r"\byour (?:feelings|emotions)\b", re.I)
+
+
+class _NoFeelingsFilter(_ClaimFilter):
+    """A sentence of a model reply that says Othos has no feelings, emotions, seasons, opinions, tastes or preferences
+    is dropped when the reply has something else; if it was all there was, a short neutral line is said (model output
+    fixes plan, fix 6: Granite said "I don't have seasons or feelings"). No claim either way. "As an AI, I can't call
+    911" only loses its "As an AI": what Othos can't do, and anything about getting help, is always said. Not used when
+    the user asked about it. Not "I don't have your calendar", "I don't have a favourite" (allowed)."""
+
+    _AI = (r"(?:an? )?(?:ai|a\.i\.|artificial intelligence|(?:large )?language model|chatbot|computer program|"
+           r"virtual assistant)(?: (?:language model|assistant|model|program|chatbot|companion))?")
+    _LEAD = re.compile(
+        r"(?:\b(?:as|being|since i'm|since i am|because i'm|because i am) " + _AI + r"\s*,?\s+(?=i\b)|"
+        r"\bi(?:'m| am) (?:just |only |merely )?" + _AI + r"\s*,?\s*(?:so|and)\s+(?=i\b))", re.I)
+    _JUST_AI = re.compile(r"^\W*(?:(?:well|honestly|but),?\s+)?i(?:'m| am) (?:just|only|merely) " + _AI + r"\W*$", re.I)
+    _NOUN = (r"(?:feelings|emotions|seasons|opinions|tastes|preferences|senses|consciousness|a body)")
+    _CLAIM = re.compile(
+        r"(?:^\s*|[,;:]\s*|\b(?:but|so|and|because|since|though|well|honestly|technically|actually)\s+)"
+        r"i (?:(?:actually|really|truly) )?(?:(?:don't|do not|can't|cannot) (?:(?:actually|really|truly) )?"
+        r"(?:have|experience|possess|feel)|have no|lack)\s+"
+        r"(?:(?:any|real|actual|personal|true|human) )*" + _NOUN + r"(?:,? (?:or|and) (?:\w+ ){0,2}\w+)?"
+        r"(?=\s*(?:[,.!?;]|$|like\b|the way\b|of my own\b|as\b|but\b|so\b|myself\b))", re.I)
+    _MUST_SAY = re.compile(r"\b(?:988|911|doctor|nurse|therapist|hotline|helpline|lifeline|emergency|crisis|help|call|"
+                           r"text|can't|cannot|won't|unable|not able)\b", re.I)
+
+    def __init__(self, question: bool = False):
+        super().__init__()
+        self._neutral = "I couldn't say." if question else "Okay."
+        self._dropped = self._said = False
+
+    def _clean(self, s: str) -> str:
+        out, gone = [], False
+        for part in re.split(r"(?<=[.!?])(\s+)", s):
+            if not part.strip():
+                if not gone:
+                    out.append(part)             # the spaces after a dropped sentence go with it
+                continue
+            plain = part.replace("’", "'")
+            stripped = self._LEAD.sub("", plain)
+            claim = self._CLAIM.search(stripped)
+            rest = stripped[:claim.start()] + stripped[claim.end():] if claim else stripped
+            gone = bool(self._JUST_AI.match(plain) or claim and not self._MUST_SAY.search(rest)) and not _help_said(plain)
+            if gone:
+                self._dropped = True
+                continue
+            if stripped != plain:
+                part = stripped[:1].upper() + stripped[1:] if not stripped[:1].isspace() else stripped
+            out.append(part)
+            self._said = True
+        return "".join(out)
+
+    def flush(self) -> str:
+        rest = super().flush()
+        if self._dropped and not self._said and not rest.strip():
+            self._said = True
+            return self._neutral
+        return rest
+
+
 _OFFER_ONLY = re.compile(
     r"^\W*(?:(?:or|and|so|also|plus|alternatively)\W+)?(?:\(?\s*)?"
     r"(?:would you like me to|would you like (?:another|more|some more|a few more)|do you want me to|want me to|"
     r"shall i|should i|i can (?:also )?(?:help|suggest|tell|share|give|look|recommend|find)|let me know if|"
     r"if you(?:'d)? like,? i can|feel free to (?:ask|let me know))\b", re.I)
+
+
+MODEL_FAILED = "Sorry, I lost that one. Could you say it again?"
 
 
 def _ends_with_offer(text: str) -> bool:
@@ -2650,7 +3213,7 @@ class _OfferFilter(_ClaimFilter):
             if self._held:                       # something follows the offer: it wasn't the last sentence
                 out.append(self._held)
                 self._held = ""
-            if self._drop and _OFFER_ONLY.match(part):
+            if self._drop and _OFFER_ONLY.match(part) and not _help_said(part):
                 self._held = part
             else:
                 out.append(part)
@@ -2663,6 +3226,21 @@ class _OfferFilter(_ClaimFilter):
         if held and not self._said:
             rest += held                         # the offer was all there was: say it
         return rest
+
+
+async def _help_in_rest(held: str, stream) -> str:
+    """Reads the rest of a reply that began "Let me check..." and gives what it says from its first sentence about
+    getting help on; '' when there's none. At most _SentenceCap.READ sentences are read."""
+    cap = _SentenceCap(0)            # nothing is spoken until help is said
+    out = [cap.feed(held)]
+    async for chunk in stream:
+        text = chunk if isinstance(chunk, str) else (
+            chunk.delta.content if isinstance(chunk, llm.ChatChunk) and chunk.delta else None)
+        out.append(cap.feed(text) if text else "")
+        if cap.full:
+            break
+    out.append(cap.flush())
+    return "".join(out).strip()
 
 
 class _ToolNameFilter(_ClaimFilter):
@@ -2788,7 +3366,7 @@ class _SpeechTidy:
                 self._paren += ch
                 if ch == ")":
                     inner = self._paren[1:-1]
-                    if len(re.findall(r"[A-Za-z']+", inner)) < self._ASIDE_WORDS:
+                    if len(re.findall(r"[A-Za-z']+", inner)) < self._ASIDE_WORDS or _help_said(inner):
                         out.append(self._clean_bit(self._paren))
                     self._paren = ""
                 continue
@@ -2811,7 +3389,7 @@ class _SpeechTidy:
         last, self._pend = self._pend, ""
         said = self._feed(last, "")
         held, self._paren = self._paren, ""
-        if held and len(re.findall(r"[A-Za-z']+", held)) < self._ASIDE_WORDS:
+        if held and (len(re.findall(r"[A-Za-z']+", held)) < self._ASIDE_WORDS or _help_said(held)):
             return said + self._clean_bit(held)                  # ":(" or a bracket never closed: said if short
         return said
 
@@ -2882,9 +3460,11 @@ _SKY_WORDS = {
     "snowy": {"snowy"}, "stormy": {"stormy"}, "foggy": {"foggy", "misty"}, "misty": {"foggy", "misty"},
     "windy": {"windy", "stormy"},
 }
-_SKY_RX = re.compile(r"\b(" + "|".join(_SKY_WORDS) + r")\b(?=\s+(?:\w+\s+)?(?:day|morning|afternoon|evening|"
-                     r"night|weather|skies|sky|outside|start|Monday|Tuesday|Wednesday|Thursday|Friday|"
-                     r"Saturday|Sunday))", re.I)
+# Sayings keep their words: "Rainy days are good for tea." (days, mornings: any day, not today) and "save it for a
+# rainy day" lost "Rainy" / "rainy" when no weather was known (gauntlet notes, Nov 23)
+_SKY_RX = re.compile(r"(?<!\bfor a )\b(" + "|".join(_SKY_WORDS) + r")\b(?=\s+(?:\w+\s+)?(?:day|morning|afternoon|"
+                     r"evening|night|weather|skies|sky|outside|start|Monday|Tuesday|Wednesday|Thursday|Friday|"
+                     r"Saturday|Sunday)\b)", re.I)
 
 
 def _weather_from(answer: str) -> dict | None:
@@ -3269,6 +3849,9 @@ class _TimeFilter:
             if out.strip():
                 self._said = True
             return out
+        if _help_said(s):
+            self._said = True
+            return s                 # "Call 988 tonight" is said as it is
         if _TIME_ONLY_SENTENCE.search(s):
             log.info("time filter: dropped %r", s.strip())
             self._dropped = self._dropped or self._fix_part(s)
@@ -3326,11 +3909,9 @@ class Assistant(Agent):
             "opinions like a friend does; never say you have no preferences. "
             "For greetings and small talk, just answer; do not use tools. "
             "Use web_search for what something is or does, news, or prices. "
-            "Use save_note when asked to remember something, and search_notes "
-            "for things the user told you before. "
             "You hear the user clearly. Only mention the camera if the user does: you see only "
             "a picture you've just taken with it, nothing else. "
-            "Never say you'll remember something unless you saved it with save_note. "
+            "Never say you saved something or will remember it: notes are kept only when the user asks in so many words. "
             "Never say you searched, researched or checked sources unless a web_search result "
             "is right in front of you; otherwise say you don't know. "
             "Never give specs, prices, figures or facts about places from memory; offer to look them up. "
@@ -3362,13 +3943,8 @@ class Assistant(Agent):
         # what the user asked Othos to hold on to (held.py): a permanent disability, pronouns, names. A name they
         # no longer use never reaches the model, even from profile.md or personal.json: it is swapped out here.
         self._held = holdon.load()
-        self._instr_base = instructions = holdon.scrub_text(instructions, self._held)
-        instructions += self._prompt_extras()
-        # The time goes last: it changes every minute, and anything after it can't
-        # reuse Ollama's cache from the previous call. Without the time it greeted
-        # with "Good morning" just after midnight.
-        instructions += f"\n\nIt is {datetime.now():%A, %B %d, %Y, %I:%M %p}."
-        super().__init__(instructions=instructions)
+        self._instr_base = holdon.scrub_text(instructions, self._held)
+        super().__init__(instructions=self._build_instructions())
         self._humor_seen: set[str] = set()   # user messages whose hints were already applied
         self._held_seen: set[str] = set()
         self._guest: str | None = None   # someone introduced as in the room this call ("my friend Sam is here")
@@ -3396,6 +3972,10 @@ class Assistant(Agent):
         # Decision 2 (the user, Nov 22): ask before searching unless asked in so many words (searchgate.py)
         self._gated_q = ""       # this turn's question, which the gate kept from searching ("not asked"): offered after
         self._pending_offer = ""  # Othos just offered to look this up; the next turn answers (searchgate.offer_reply)
+        self._note_follow = None   # Othos asked what to save, or when an appointment is: the next turn answers
+        self._last_note = None     # the file save_note wrote last
+        self._last_removed = None  # where the note removed last this call went (deleted\), for "put that back"
+        self._last_cleared = None  # the clean-out folder of this call's "start clean", for "put them back"
         self._offer_asked = False  # the answer wasn't clear and Othos asked once ("now, later, or not at all?")
         self._held_offer = ""    # "not right now": kept for this call, until "go ahead and look that up now"
         self._code_chat_offer = None  # "Switch to code chat? That ends this call." waiting for a plain yes
@@ -3430,7 +4010,7 @@ class Assistant(Agent):
                 if kind not in ("save", "later"):
                     return None     # the model's own offer: a plain yes is searched by the older path in llm_node
                 q = _offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx) or ""
-            if not q or searchgate.self_harm(q):
+            if not q or turnguard.blocks("offer_search", q):
                 return None
             log.info("answer to the search offer: %s", kind or "something else")   # the kind only, never the words
             if kind in ("yes", "save"):
@@ -3445,7 +4025,7 @@ class Assistant(Agent):
                 self._pending_offer, self._offer_asked = q, True     # "Hmm." / "Maybe.": asked once, never twice
                 return "Sorry, should I look that up now, save it for later, or leave it?"
             # anything else is a new topic: the offer lapses (one kept by "not right now" stays)
-        if self._held_offer and searchgate.brings_back(text) and not searchgate.self_harm(self._held_offer):
+        if self._held_offer and searchgate.brings_back(text) and not turnguard.blocks("offer_search", self._held_offer):
             q, self._held_offer = self._held_offer, ""
             log.info("search brought back after \"not now\"")
             return q, _lookup_lead(q)
@@ -3461,12 +4041,14 @@ class Assistant(Agent):
         text = (last.text_content or "").strip()
         if len(text.split()) > 6 or re.search(r"\babout\b", text, re.I):
             return False  # "tell me more about X" is a new question
+        if _says_no(text):
+            return False  # "Okay. No." to "Want to hear more?" (Nov 25 call: "Okay" was taken as a yes)
         if _MORE_WORDS.search(text):
             return True
         msgs = [i for i in chat_ctx.items if isinstance(i, llm.ChatMessage) and i.role == "assistant"]
         last_said = (msgs[-1].text_content or "").lower() if msgs else ""
         asked = "more" in last_said or "want the headlines" in last_said  # after a news summary
-        return bool(asked and _YES.search(text))
+        return bool(asked and (_YES.search(text) or _ASKED_MORE.search(last_said) and _HEARTY_YES.match(text)))
 
     # ---- decide in code which tools the model may use this turn ------------
     def _source_reply(self, chat_ctx) -> str:
@@ -3549,9 +4131,11 @@ class Assistant(Agent):
             allowed = set()   # "What happened to your search?" is answered by code (llm_node), never searched
         if self._wants_more(chat_ctx):
             allowed.add("more_results")
+        if _says_no(self._user_text) and _ASKED_MORE.search(_last_said(chat_ctx)):
+            allowed = set()   # "No more." to "Want to hear more?": nothing to look up, "Okay." by code
         self._gated_q = ""
         if ("web_search" in allowed and not _query_from(self._user_text, chat_ctx)
-                and any(searchgate.this_computer(t) or searchgate.private(t) for t in self._recent_user[-3:])):
+                and any(turnguard.blocks("search_from_recent", t) for t in self._recent_user[-3:])):
             # "Look it up." after "my computer specs": the model would write the search from the earlier, private turn
             # (Nov 23 call: it searched the user's name and town)
             allowed = allowed - {"web_search"}
@@ -3564,11 +4148,13 @@ class Assistant(Agent):
             if why == "not asked":
                 # Decision 2: answered from what Othos knows, then offered by code ("Want me to look that up?")
                 self._gated_q = _searchable(self._user_text, chat_ctx) or ""
-        if self._guest:
+        if turnguard.blocks("notes_tools", guest=bool(self._guest)):
             allowed = allowed - {"save_note", "search_notes"}   # the owner's notes; the tools refuse too
         self._allowed = allowed
         by_name = llm.ToolContext(tools).function_tools
-        picked = [t for name, t in by_name.items() if name in allowed]
+        # the notes tools stay with code (it saves and searches the notes itself): handing them to the model only made
+        # it read their definitions, 11-30 s on this laptop (Nov 25 call), on chat that merely says "save" or "note"
+        picked = [t for name, t in by_name.items() if name in allowed - _CODE_ONLY_TOOLS]
         log.debug("tools offered this turn: %s", sorted(allowed & set(by_name)) or "none")
         return picked
 
@@ -3576,9 +4162,47 @@ class Assistant(Agent):
         """The voice, with pronunciations.json / personal.json respellings ("VRAM" -> "vee ram")."""
         # never-say names (held.py) swapped out first, whatever wrote the text: model, code, or session.say
         # then formatting and bracketed asides taken out, so only speech is read (_SpeechTidy)
-        async for frame in Agent.default.tts_node(self, _respelled(_tidied(holdon.scrub(text, self._held))),
+        async for frame in Agent.default.tts_node(self, _respelled(_tidied(holdon.scrub(self._noting(text), self._held))),
                                                   model_settings):
             yield frame
+
+    async def _noting(self, text):
+        """What Othos is saying now, kept for busy_word_heard's echo guard (its own "Goodbye" heard back)."""
+        self._saying = ""
+        async for piece in text:
+            self._saying = (self._saying + str(piece))[-500:]
+            yield piece
+
+    def busy_word_heard(self, text: str) -> str | None:
+        """A final transcript that is one word, 'Bye.' or 'Stop.', said while Othos is speaking or working: LiveKit holds
+        it (fewer words than interruption min_words) until the user speaks again (Nov 24 call: "Bye." waited 11 s).
+        Acted on here instead: a goodbye says goodbye and hangs up (not with a guest in the room, whose bye it may be,
+        and not after a self-harm turn); a stop interrupts. Returns what was done ('bye', 'stop') or None."""
+        s = self.session
+        speech = getattr(s, "current_speech", None)
+        if speech is None or speech.done() or not speech.allow_interruptions or speech.interrupted:
+            return None      # not busy, or not interruptible: LiveKit takes the turn as usual
+        kind = _busy_word(text, getattr(self, "_saying", ""), int(s.options.interruption.get("min_words", 0) or 0))
+        if kind is None:
+            return None
+        if kind == "bye" and (self._guest or turnguard.blocks("reply_filters", getattr(self, "_user_text", "") or "")):
+            log.info("one-word goodbye while busy left to LiveKit (guest in the room or a grave turn)")
+            return None
+        try:
+            s.clear_user_turn()     # the held word, so it isn't joined to the next turn
+            s.interrupt()
+        except RuntimeError as e:
+            log.info("one-word %s while busy not acted on: %s", kind, e)
+            return None
+        if kind == "bye":
+            name = _user_name()
+            s.say(f"Goodbye, {name}! Talk soon." if name else "Goodbye! Talk soon.")
+            log.info("one-word goodbye while busy: said goodbye, ending the call")
+            self._handoff = asyncio.ensure_future(_end_call(s))
+        else:
+            s.say("Okay.")
+            log.info("one-word stop while busy: interrupted")
+        return kind
 
     async def transcription_node(self, text, model_settings):
         """What the call page shows: never-say names swapped out, the same as the voice (held.py)."""
@@ -3651,6 +4275,18 @@ class Assistant(Agent):
         """The language model for this turn: the normal one, or in gaming mode
         (GPU-heavy game) the CPU-only gaming model. Chosen per turn, so a switch
         never lands in the middle of a reply."""
+        said = False
+        try:
+            async for chunk in self._model_chunks(chat_ctx, tools, model_settings):
+                said = said or isinstance(chunk, str) or bool(getattr(chunk, "delta", None) and (chunk.delta.content or chunk.delta.tool_calls))
+                yield chunk
+        except Exception as e:
+            # "The model produced output that does not match the expected format" twice, then a minute of silence (Nov 25)
+            log.warning("the model gave no usable reply: %s", type(e).__name__)      # never its words
+            if not said:
+                yield MODEL_FAILED
+
+    async def _model_chunks(self, chat_ctx, tools, model_settings):
         chat_ctx = _for_model(chat_ctx)   # results read out word for word aren't sent twice
         g = self._gaming
         if g is None or not g.use_gaming_model or g.cpu_llm is None:
@@ -3670,6 +4306,15 @@ class Assistant(Agent):
     def _prompt_extras(self) -> str:
         """What the user said about the jokes and what they asked Othos to hold on to, as instruction sentences."""
         return humor.prompt_line(self._humor) + holdon.prompt_line(self._held)
+
+    _weather_line = ""   # the weather sentence, set once it arrives (entrypoint's use_weather)
+
+    def _build_instructions(self) -> str:
+        """The whole instruction text, built in this one place so no part is lost when another part changes.
+        The time goes last: it changes every minute, and anything after it can't reuse the model server's cache from
+        the previous call. Without the time it greeted with "Good morning" just after midnight."""
+        return (self._instr_base + self._prompt_extras() + self._weather_line
+                + f"\n\nIt is {datetime.now():%A, %B %d, %Y, %I:%M %p}.")
 
     async def _code_chat_after_pin(self, rid: str, request: str, wait: float = 60.0, poll: float = 0.5) -> None:
         """Code chat once the owner's PIN approves request `rid` (typed in the Othos window); after `wait` seconds
@@ -3691,6 +4336,36 @@ class Assistant(Agent):
         except Exception as e:     # noqa: BLE001  (the call may have ended)
             log.warning("owner PIN wait for code chat stopped: %s", type(e).__name__)
 
+    async def _site_task_after_pin(self, rid: str, wait: float = 110.0, poll: float = 0.5) -> None:
+        """A site task started by voice is queued once the owner's PIN approves request `rid`; with no approval in time
+        (or a newer start replacing it) it's dropped and never queued. ownerpin keeps a request 2 minutes."""
+        deadline = time.monotonic() + wait
+        try:
+            while time.monotonic() < deadline:
+                current = getattr(self._workers, "pin_wait", None)
+                if not current or current.get("rid") != rid:
+                    return                                   # replaced by a newer start, or already done
+                if await asyncio.to_thread(ownerpin.take, rid, "site_task"):
+                    said = await asyncio.to_thread(self._workers.pin_done)
+                    log.info("owner PIN approved a site task by voice")
+                    if said and self.session is not None:
+                        self.session.say("Thanks. " + said)
+                    return
+                await asyncio.sleep(poll)
+            current = getattr(self._workers, "pin_wait", None)
+            if current and current.get("rid") == rid:
+                await asyncio.to_thread(self._workers.pin_dropped)
+                log.info("owner PIN for a site task: none came, nothing queued")
+                if self.session is not None:
+                    self.session.say("I didn't get the owner's PIN, so I haven't started that task.")
+        except asyncio.CancelledError:
+            current = getattr(self._workers, "pin_wait", None)
+            if current and current.get("rid") == rid:
+                await asyncio.to_thread(self._workers.pin_dropped)
+            raise
+        except Exception as e:     # noqa: BLE001  (the call may have ended)
+            log.warning("owner PIN wait for a site task stopped: %s", type(e).__name__)
+
     async def _held_hints(self, msg_id: str, user_text: str) -> str:
         """"I'm permanently disabled", "my pronouns are she/they", "my name is now Jo", "my friend Sam said she...":
         kept for every later call (held.py). Returns the short line to say back when the whole turn was that
@@ -3709,8 +4384,7 @@ class Assistant(Agent):
             holdon.save(new)
             self._instr_base = holdon.scrub_text(self._instr_base, new)   # a name just retired leaves the instructions
             try:
-                await self.update_instructions(self._instr_base + self._prompt_extras()
-                                               + f"\n\nIt is {datetime.now():%A, %B %d, %Y, %I:%M %p}.")
+                await self.update_instructions(self._build_instructions())
             except Exception as e:
                 log.info("held: instructions not updated mid-call: %s", e)
             log.info("held: %s", kinds)   # the kind only, never the words
@@ -3730,13 +4404,229 @@ class Assistant(Agent):
             self._humor = new
             humor.save(new)
             try:
-                await self.update_instructions(self._instr_base + humor.prompt_line(new) + holdon.prompt_line(self._held)
-                                               + f"\n\nIt is {datetime.now():%A, %B %d, %Y, %I:%M %p}.")
+                await self.update_instructions(self._build_instructions())
             except Exception as e:
                 log.info("humor: instructions not updated mid-call: %s", e)
         humor.log_event(kinds, self._humor)
         log.info("humor hint %s -> level %d, puns %s, keep %s", kinds, self._humor["level"], self._humor["puns"], self._humor["keep"])
         return line if line and humor.whole_hint(user_text, kinds) else ""
+
+    async def _save_by_code(self, note: str, reminder: bool = False, ask: bool = True) -> str:
+        """Saves the note the user asked for and gives the line to say; asks for what's missing ("What should I save?",
+        "What day and time is it?"), which the next turn answers."""
+        if turnguard.blocks("save_by_voice", guest=bool(self._guest)):
+            log.info("note asked for by voice: refused")
+            return "Notes are only for the owner, so I didn't save that."
+        if not note:
+            self._note_follow = {"kind": "what"}
+            return "Sure. What should I save?"
+        self._last_note = None
+        said = await self.save_note(None, note)
+        log.info("note asked for by voice: %s", "saved" if said.startswith("Saved.") else "refused")     # never the words
+        if not said.startswith("Saved."):
+            return "That looks like a password or a number I never keep in notes, so I didn't save it."
+        reply = f"Saved: {_to_you(note).rstrip('.!')}."
+        if ask and notes_intent.needs_when(note):
+            self._note_follow = {"kind": "when", "text": note, "path": self._last_note}
+            return reply + " What day and time is it?"
+        return reply + (" I can't remind you at a set time, but you can ask me for it." if reminder else "")
+
+    async def _answer_note_follow(self, follow: dict) -> str | None:
+        """The turn after "What should I save?" or "What day and time is it?"; None when it isn't an answer."""
+        text = self._user_text
+        if turnguard.blocks("note_follow", text, guest=bool(self._guest)):
+            return None
+        if follow["kind"] == "remove":
+            return self._answer_removal(follow, text)
+        if follow["kind"] == "remove_all":
+            return self._answer_clean_out(follow, text)
+        if follow["kind"] == "remove_what":
+            if searchgate.declines(text) or notes_intent.remove_answer(text) == "no":
+                return "Okay."
+            wanted = notes_intent.remove_request(text)
+            if wanted is None and "?" not in text and (notes_intent.key_words(text) or notes_intent.APPOINTMENT.search(text)):
+                wanted = text                # "The dentist one."
+            return self._offer_removal(wanted) if wanted else None
+        if follow["kind"] == "what":
+            if notes_intent.when_answer(text) == "no" or searchgate.declines(text):
+                return "Okay."
+            note = notes_intent.plain_note(text)
+            return await self._save_by_code(note) if note else None
+        kind = notes_intent.when_answer(text)
+        if kind == "no":
+            return "Okay, I'll leave it without a time." if follow["kind"] == "when" else "Okay."
+        if kind != "when":
+            return None                    # something else: the question lapses
+        note = notes_intent.add_when(follow["text"], text)
+        reply = await self._save_by_code(note, ask=False)      # asked once, not again ("Sometime in March.")
+        # the note just saved without a time goes only once the new one is there: a refused or failed save keeps it
+        if follow["kind"] == "when" and (old := follow.get("path")) is not None and self._last_note not in (None, old):
+            old.unlink(missing_ok=True)
+        return reply
+
+    def _note_answer(self, wanted: str, strict: bool, say_none: bool = True) -> str | None:
+        """The answer to a question about the user's notes, worded by code; None to fall back on the notes search.
+        strict: they asked when something is, so a note must name that very thing (Nov 25 call: "When is that dentist
+        appointment?" was answered from an old note about another one, as if it were tomorrow)."""
+        if turnguard.blocks("notes_read", guest=bool(self._guest)):
+            return "Notes are only for the owner, so I can't check them right now."
+        words = notes_intent.key_words(wanted)
+        notes = [n for p in NOTES_DIR.glob("*.md") if (n := _read_note(p))]
+        if words:
+            def hits(n):
+                return sum(bool(re.search(rf"\b{re.escape(w)}", f"{n['text']} {n['tags']}", re.I)) for w in words)
+            best = max((hits(n) for n in notes), default=0)
+            found = [n for n in notes if best and hits(n) == best and (not strict or best == len(words))]
+        else:
+            found = [n for n in notes if notes_intent.APPOINTMENT.search(n["text"])] if notes_intent.APPOINTMENT.search(wanted) else []
+        if not found:
+            return "I don't have a note about that." if strict and say_none else None
+        today = datetime.now().date()
+
+        def order(n):     # what's coming, soonest first; then notes with no date, newest first; then what's past
+            d = notes_intent.note_date(n["text"], n["saved"])
+            return (0, d.toordinal()) if d and d >= today else (1 if d is None else 2, -n["saved"].timestamp())
+        found.sort(key=order)
+        log.info("notes asked about by voice: %d found", len(found))
+        first = found[0]
+
+        def line(n):
+            return _to_you(n["text"]).strip().rstrip(".")
+        if order(first)[0] == 2:
+            return f"The last note I have about that, {_when_saved(first['saved'])}, says: {line(first)}. That date has passed."
+        reply = f"Here's your note, {_when_saved(first['saved'])}: {line(first)}."
+        more = [n for n in found[1:] if order(n)[0] != 2]
+        return reply + (f" And another, {_when_saved(more[0]['saved'])}: {line(more[0])}." if more else "")
+
+    # ------------------------------------------------------------ removing a note by voice (Proposal 1, step 1)
+    def _removal_reply(self, chat_ctx) -> str | None:
+        """Removing a note, or putting the last one back, when the user's own words ask; None when they don't (or on a
+        self-harm turn, left whole for the kind reply). Code finds the note and reads it back with "Remove it?"; only a
+        plain yes to that, on the next turn, removes it (_answer_removal). Never the model's choice."""
+        text = self._user_text
+        last = _last_said(chat_ctx)
+        # no clean-out to bring back: "Put my notes back" is the last single removal's
+        cleared = self._last_cleared if self._last_cleared and self._last_cleared.is_dir() else _newest_clean_out()
+        back_all = cleared is not None and notes_intent.puts_all_back(text, self._last_cleared is not None)
+        back =not back_all and notes_intent.put_back(text, self._last_removed is not None)
+        just_saved = self._last_note is not None and last.startswith("Saved:")
+        wanted = None if back or back_all else notes_intent.remove_request(text, just_saved)
+        notes_talk = just_saved or bool(re.search(r"\b(?:notes?|reminders?)\b", last, re.I))
+        every = not back and not back_all and wanted is None and notes_intent.removes_all(text, notes_talk)
+        if not back and not back_all and wanted is None and not every:
+            return None
+        why = turnguard.why("remove_note", text, guest=bool(self._guest))
+        if why == "guest":
+            return "Notes are only for the owner, so I didn't change any."
+        if why:
+            return None
+        if back_all:
+            put, kept = _put_back_all(cleared)
+            self._last_cleared = None
+            log.info("notes put back by voice: %d, %d left removed", put, kept)
+            if not put:
+                return "There are no removed notes I can put back."
+            said = f"Put back all {put} notes." if put > 1 else "Put back 1 note."
+            return said + (f" {kept} stayed removed, because a note with the same name is there now." if kept else "")
+        if back:
+            removed = self._last_removed if self._last_removed and self._last_removed.exists() else _newest_removed()
+            n = _read_note(removed) if removed else None
+            if not n or (path := _put_back_file(removed)) is None:
+                return "There's no removed note I can put back."
+            self._last_removed, self._last_note = None, path
+            log.info("note put back by voice")
+            return f"Put back: {_to_you(n['text']).strip().rstrip('.')}."
+        if every:
+            return self._offer_clean_out()
+        return self._offer_removal(wanted)
+
+    def _offer_clean_out(self) -> str:
+        """Says how many notes there are and asks first (Proposal 1, step 1b); only a plain yes on the next turn moves
+        them (_answer_clean_out). The notes counted are the ones moved: one saved later isn't."""
+        paths = sorted(NOTES_DIR.glob("*.md"))
+        if not paths:
+            return "You don't have any notes, so there's nothing to remove."
+        self._note_follow = {"kind": "remove_all", "paths": paths}
+        log.info("remove all notes asked: %d, asked first", len(paths))
+        if len(paths) == 1:
+            return "That's 1 note. Remove it and start clean?"
+        return f"That's {len(paths)} notes. Remove all of them and start clean?"
+
+    def _answer_clean_out(self, follow: dict, text: str) -> str | None:
+        """The turn after "Remove all of them and start clean?": a plain yes moves every counted note to one clean-out
+        folder in deleted\\, a no keeps them, anything else lets the question lapse with nothing removed."""
+        answer = notes_intent.remove_all_answer(text)
+        if answer == "no":
+            return "Okay, I've kept them all."
+        if answer != "yes":
+            return None
+        paths = [p for p in follow["paths"] if p.exists()]
+        if not paths:
+            return "Those notes are already gone."
+        self._last_cleared = _clean_out(paths)
+        if self._last_note in paths:
+            self._last_note = None
+        log.info("notes cleaned out by voice: %d moved to deleted", len(paths))
+        said = f"Removed all {len(paths)} notes." if len(paths) > 1 else "Removed your note."
+        return said + " You're starting clean. If you change your mind, say put my notes back."
+
+    def _offer_removal(self, wanted: str) -> str:
+        """Reads the note back and asks "Remove it?"; '' wanted = the note just saved."""
+        if wanted == "":
+            found = [(p, n) for p in [self._last_note] if p is not None and p.exists() and (n := _read_note(p))]
+        else:
+            found = self._notes_named(wanted)
+        if not found:
+            if wanted == "":
+                self._note_follow = {"kind": "remove_what"}
+                return "Which note should I remove? Say what it's about."
+            log.info("remove a note asked: none found")
+            return "I don't have a note about that, so I haven't removed anything."
+        log.info("remove a note asked: %d found, asked first", len(found))
+        (path, n), rest = found[0], [p for p, _ in found[1:]]
+        self._note_follow = {"kind": "remove", "path": path, "rest": rest}
+        lead = f"I have {len(found)} notes about that. The first, " if rest else "Your note, "
+        return f"{lead}{_when_saved(n['saved'])}: {_to_you(n['text']).strip().rstrip('.')}. Remove it?"
+
+    def _answer_removal(self, follow: dict, text: str) -> str | None:
+        """The turn after "Remove it?": a plain yes removes it (moved to deleted\\), a no keeps it and offers the next
+        one found, anything else lets the question lapse with nothing removed."""
+        answer = notes_intent.remove_answer(text)
+        if answer == "yes":
+            path = follow["path"]
+            if not path.exists():
+                return "That note's already gone."
+            self._last_removed = _remove_note_file(path)
+            if self._last_note == path:
+                self._last_note = None
+            log.info("note removed by voice (moved to deleted)")
+            return "Removed. If that was the wrong one, say put that note back."
+        if answer != "no":
+            return None
+        rest = [p for p in follow.get("rest") or [] if p.exists()]
+        if rest and (n := _read_note(rest[0])):
+            self._note_follow = {"kind": "remove", "path": rest[0], "rest": rest[1:]}
+            return f"Okay, kept. The next, {_when_saved(n['saved'])}: {_to_you(n['text']).strip().rstrip('.')}. Remove that one?"
+        return "Okay, I've kept it."
+
+    def _notes_named(self, wanted: str) -> list:
+        """(path, note) for the notes that best match the words, soonest coming first, then undated newest first,
+        then past ones; [] when none does."""
+        words = notes_intent.key_words(re.sub(r"\b(?:last|latest|one|note|notes|reminder|reminders)\b", " ", wanted, flags=re.I))
+        notes = [(p, n) for p in NOTES_DIR.glob("*.md") if (n := _read_note(p))]
+        if words:
+            def hits(n):
+                return sum(bool(re.search(rf"\b{re.escape(w)}", f"{n['text']} {n['tags']}", re.I)) for w in words)
+            best = max((hits(n) for _, n in notes), default=0)
+            found = [(p, n) for p, n in notes if best and hits(n) == best]
+        else:
+            found = [(p, n) for p, n in notes if notes_intent.APPOINTMENT.search(n["text"])] if notes_intent.APPOINTMENT.search(wanted) else []
+        today = datetime.now().date()
+
+        def order(pn):
+            d = notes_intent.note_date(pn[1]["text"], pn[1]["saved"])
+            return (0, d.toordinal()) if d and d >= today else (1 if d is None else 2, -pn[1]["saved"].timestamp())
+        return sorted(found, key=order)
 
     async def _self_check_reply(self, user_text: str) -> str:
         """The quiet self-check behind "How are you?": looks at this PC and the call, nothing spoken
@@ -3840,9 +4730,11 @@ class Assistant(Agent):
             if what != "silent":
                 self._asked_speaker = spk   # whom Othos is answering: their reply to a question is the one that counts
                 if who := self._voices.label_for_model(spk):
-                    # the model is told who spoke ("(said by Sam) Othos, what's your name?"); the call keeps the words
+                    # the model is told who spoke ("(said by Sam) Othos, what's your name?"); the call keeps the words.
+                    # This turn's own words only: a cut-off start joined into _user_text is already in the call.
                     chat_ctx = chat_ctx.copy()
-                    chat_ctx.items[-1] = llm.ChatMessage(role="user", content=[f"(said by {who}) {self._user_text}"])
+                    chat_ctx.items[-1] = llm.ChatMessage(
+                        role="user", content=[f"(said by {who}) {_as_othos(chat_ctx.items[-1].text_content or '')}"])
             if what == "silent":
                 await self._held_hints(last.id, self._user_text)   # "Sam's pronouns are..." still kept
                 log.info("guest mode: not spoken to, no reply")
@@ -3904,6 +4796,13 @@ class Assistant(Agent):
             # Firestarter / the Smithy (the CPU workers), handled in code: workers_voice.py
             # ('' = say nothing: a step of a how-to being recorded, howto_recorder.py)
             log.info("workers by voice (%s)", "spoke" if fs_reply else "silent")     # never the words
+            wait = getattr(self._workers, "pin_wait", None)
+            if wait and wait.get("rid") != getattr(self, "_pin_watched", None):
+                # a site task waits for the owner's PIN, typed in the Othos window (workers_voice._pin_hold)
+                self._pin_watched = wait["rid"]
+                if (older := getattr(self, "_pin_task", None)) and not older.done():
+                    older.cancel()           # a newer start replaced it (workers_voice cancelled its request)
+                self._pin_task = asyncio.create_task(self._site_task_after_pin(wait["rid"]))   # kept: not garbage-collected
             if fs_reply:
                 yield fs_reply
             return
@@ -3927,19 +4826,36 @@ class Assistant(Agent):
         if isinstance(last, llm.ChatMessage) and last.role == "user":
             # notes and the camera done by code when the user's own words ask, never left to the model to call the
             # tool (model output fixes plan, fix 2: Granite said "I've saved Jane's birthday" and saved nothing)
-            if ((note := _save_ask(self._user_text)) is not None and not holdon.catch(self._user_text, self._held)
-                    and not humor.catch(self._user_text)):
+            follow, self._note_follow = self._note_follow, None
+            if follow and (reply := await self._answer_note_follow(follow)):
+                yield reply
+                return
+            if (reply := self._removal_reply(chat_ctx)) is not None:
+                # "Remove the note about the dentist." (Proposal 1, step 1): asked first, never saved as a note
+                yield reply
+                return
+            # "Save it for later." to an offer to look something up is that answer, not a note
+            to_offer = (offer_then or _offered_lookup(chat_ctx)) and searchgate.offer_reply(self._user_text) != ""
+            if (not to_offer and (note := _save_ask(self._user_text, _user_before(chat_ctx))) is not None
+                    and not holdon.catch(self._user_text, self._held) and not humor.catch(self._user_text)):
                 # ("Remember that I use they/them" is held.py's and "Remember I hate puns" humor.py's, further down)
-                said = await self.save_note(None, note)
-                log.info("note asked for by voice: %s", "saved" if said.startswith("Saved.") else "refused")
-                if said.startswith("Saved."):
-                    yield f"Saved: {_to_you(note).rstrip('.!')}."
-                elif "only for the owner" in said:
-                    yield "Notes are only for the owner, so I didn't save that."
-                else:
-                    yield "That looks like a password or a number I never keep in notes, so I didn't save it."
+                yield await self._save_by_code(note, reminder=bool(_REMIND.search(self._user_text)))
+                return
+            if ("?" not in self._user_text and not turnguard.blocks("ask_when", self._user_text, guest=bool(self._guest))
+                    and (news := notes_intent.new_appointment(self._user_text)) and not notes_intent.has_when(self._user_text)):
+                # "I've got a dentist appointment coming up." with no day or time (the user's ask, Nov 25)
+                self._note_follow = {"kind": "new", "text": news}
+                log.info("appointment with no day or time: asked for one")
+                yield "What day and time is it? I'll save it for you."
                 return
             if (wanted := _find_ask(self._user_text)) is not None:
+                when, own = notes_intent.asks_when(self._user_text), notes_intent.own(self._user_text)
+                if (reply := self._note_answer(wanted, strict=when, say_none=own)) is not None:
+                    yield reply
+                    return
+                if when:
+                    wanted = None        # "When's the bus coming?" with no note about it: not a question about notes
+            if wanted is not None:
                 found = await self.search_notes(None, wanted)
                 self._verbatim = False       # spoken here, not as a tool's output
                 lines = [ln for ln in found.splitlines() if ln.startswith("[")]
@@ -4014,7 +4930,7 @@ class Assistant(Agent):
             if (reply := await self._news_followup(self._user_text)) is not None:
                 yield reply
                 return
-            if self._followup_query and (searchgate.self_harm(self._user_text) or searchgate.private(self._user_text)):
+            if self._followup_query and turnguard.blocks("follow_up", self._user_text):
                 self._followup_query = ""
             if self._followup_query:  # a question about one story: search it, keep the roundup
                 q, self._followup_query = self._followup_query, ""
@@ -4027,6 +4943,7 @@ class Assistant(Agent):
                 yield reply
                 return
             q, lead = reply
+            self._answer_for = q      # the question that was offered decides an answer or a list, not the words of the yes
             yield lead
             yield llm.ChatChunk(
                 id="othos-search",
@@ -4047,7 +4964,7 @@ class Assistant(Agent):
             return
         if (isinstance(last, llm.ChatMessage) and last.role == "user" and self._offered_web
                 and _YES.match(self._user_text) and not _STOP.match(self._user_text.strip())
-                and searchgate.go_ahead(self._user_text) and not searchgate.self_harm(self._offered_web)):
+                and searchgate.go_ahead(self._user_text) and not turnguard.blocks("offer_search", self._offered_web)):
             # "Yes" to "Want me to search the web?" after a Q and A answer: Tavily this time
             asked_web = next((i.text_content or "" for i in reversed(chat_ctx.items[:-1])
                               if isinstance(i, llm.ChatMessage) and i.role == "assistant"), "")
@@ -4063,13 +4980,16 @@ class Assistant(Agent):
                     )]),
                 )
                 return
-        if (isinstance(last, llm.ChatMessage) and last.role == "user" and _YES_ONLY.match(self._user_text.strip())
-                and searchgate.go_ahead(self._user_text) and _offered_lookup(chat_ctx)
-                and (q := _offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx))
-                and not searchgate.self_harm(q)):
+        if (isinstance(last, llm.ChatMessage) and last.role == "user" and _offered_lookup(chat_ctx)
+                and (_YES_ONLY.match(self._user_text.strip()) and searchgate.go_ahead(self._user_text)
+                     or searchgate.offer_reply(self._user_text) == "yes")
+                and (q := _offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx)
+                     or (_same_topic_question(chat_ctx) if _offered_lookup(chat_ctx) else None))
+                and not turnguard.blocks("offer_search", q)):
             # "Please do." to the model's own "Can I look that up for you?": search the question it offered to look
             # up (Nov 19 call: two yeses never searched, then the model said "Let me check..." without searching)
             log.info("search after a yes to Othos's offer: %r", q)
+            self._answer_for = q
             yield _lookup_lead(q)
             yield llm.ChatChunk(
                 id="othos-search",
@@ -4083,6 +5003,25 @@ class Assistant(Agent):
             reply = _search_status(chat_ctx)
             log.info("search status answered by code: %r", reply)
             yield reply
+            return
+        if (isinstance(last, llm.ChatMessage) and last.role == "user"
+                and _ASKED_WHAT_TO_SEARCH.search(_last_said(chat_ctx)) and searchgate.declines(self._user_text)):
+            # "I'm good, Othos, but thank you." heard as "'m glad at Othos, but thank you." was searched (Nov 24 call)
+            log.info("nothing to search: the user said no")
+            yield "Okay."
+            return
+        if (isinstance(last, llm.ChatMessage) and last.role == "user"
+                and _ASKED_WHAT_TO_SEARCH.search(_last_said(chat_ctx)) and _SAME_TOPIC.match(self._user_text)
+                and (q := _same_topic_question(chat_ctx))):
+            log.info("search for the topic just talked about")     # the kind only, never the words
+            yield _lookup_lead(q)
+            yield llm.ChatChunk(
+                id="othos-search",
+                delta=llm.ChoiceDelta(role="assistant", tool_calls=[llm.FunctionToolCall(
+                    name="web_search", arguments=json.dumps({"query": q, "count": 4}),
+                    call_id=f"search_{uuid.uuid4().hex[:12]}",
+                )]),
+            )
             return
         if (isinstance(last, llm.ChatMessage) and last.role == "user"
                 and _ASKED_WHAT_TO_SEARCH.search(_last_said(chat_ctx))
@@ -4204,7 +5143,7 @@ class Assistant(Agent):
                 and _notes_question(self._user_text)):
             # "What did I say about X?": search notes with the user's own words.
             # The model spent ~12.5 s writing this call; search_notes drops the
-            # filler words itself. Saving ("remember that...") stays with the model.
+            # filler words itself. Saving is code's too (_save_by_code); the model never holds the notes tools.
             q = _ADDRESS.sub("", self._user_text).strip() or self._user_text
             log.info("notes search started by code: %r", q)
             yield llm.ChatChunk(
@@ -4216,7 +5155,7 @@ class Assistant(Agent):
             )
             return
         if (isinstance(last, llm.ChatMessage) and last.role == "user" and google_tools.asks_calendar(self._user_text)
-                and not _SEARCH_WORDS.search(self._user_text)):
+                and not _SEARCH_WORDS.search(self._user_text) and _use_calendar(self._user_text)):
             # "What's on my calendar tomorrow?" / "Am I free Thursday afternoon?": Google Calendar, read-only, worded by code
             try:
                 reply = await asyncio.wait_for(asyncio.to_thread(google_tools.calendar_answer, self._user_text), timeout=12)
@@ -4280,10 +5219,18 @@ class Assistant(Agent):
             return
         asked = next((i.text_content or "" for i in reversed(chat_ctx.items[:-1])
                       if isinstance(i, llm.ChatMessage) and i.role == "assistant"), "")
-        if isinstance(last, llm.ChatMessage) and last.role == "user" and not self._allowed and (
+        # words about self-harm: the model's reply isn't shortened or reworded, and no quick "Goodbye! Talk soon." (the
+        # crisis plan's own reply isn't built)
+        grave = isinstance(last, llm.ChatMessage) and last.role == "user" and turnguard.blocks("reply_filters", self._user_text)
+        if isinstance(last, llm.ChatMessage) and last.role == "user" and not self._allowed and not grave and (
                 reply := _quick_reply(self._user_text, _user_name(), asked)):
             # plain "thank you" / "bye": no need to wait ~10 s for the model
             log.info("quick reply: %r", reply)
+            if reply.startswith("Goodbye") and not self._guest:
+                # a whole-turn goodbye ("Bye.", "Right, I'm off. Bye.") hangs up once it's said (the user, Nov 25:
+                # "Yes, hang up"); with a guest in the room the bye may be theirs, so the call stays
+                log.info("ending the call after a goodbye")
+                self._handoff = asyncio.create_task(_end_call(self.session))
             yield reply
             return
         name = _user_name()
@@ -4305,9 +5252,17 @@ class Assistant(Agent):
         # a reply to the user's own words, not to a search result: "I found that..." can't be true (no search has run)
         claimf = _ClaimFilter() if isinstance(last, llm.ChatMessage) and last.role == "user" else None
         # ...and "I've saved that" / "I'll remember" can't be true either (no save has run): said as it is
-        savef = _SavedClaimFilter() if claimf else None
+        savef = _SavedClaimFilter() if claimf and not grave else None
+        if isinstance(last, llm.FunctionCallOutput) and last.name == "search_notes" and not turnguard.blocks("notes_found_reply", self._user_text):
+            # "Saved: you have a dentist appointment tomorrow morning" after a notes search, with nothing saved (Nov 24 call)
+            savef = _SavedClaimFilter(found=True)
         # a closing "Would you like me to...?" left out when the last reply ended with one too (fix 7)
-        offerf = _OfferFilter(_ends_with_offer(asked)) if claimf else None
+        offerf = _OfferFilter(_ends_with_offer(asked)) if claimf and not grave else None
+        # two sentences, or six for a story / explanation / steps (fix 5); last, on what is really spoken
+        capf = _SentenceCap(6 if _LONG_ASK.search(self._user_text) else 2) if claimf and not grave else None
+        # no "I don't have feelings / as an AI" unless the user asked about it (fix 6)
+        feelf = (_NoFeelingsFilter("?" in self._user_text)
+                 if claimf and not grave and not _ASKS_ABOUT_SELF.search(self._user_text) else None)
 
         toolf = _ToolNameFilter()    # "web_search" is never said out loud (Nov 21, 01:47 call)
         said: list[str] = []         # what was spoken this turn (did the model already offer to look it up?)
@@ -4318,9 +5273,11 @@ class Assistant(Agent):
             text = namef.feed(text) if namef else text
             text = claimf.feed(text) if claimf and text else text
             text = savef.feed(text) if savef and text else text
+            text = feelf.feed(text) if feelf and text else text
             text = toolf.feed(text) if text else text
             text = timef.feed(text) if timef and text else text
             text = offerf.feed(text) if offerf and text else text
+            text = capf.feed(text) if capf and text else text
             said.append(text or "")
             return text
 
@@ -4330,11 +5287,15 @@ class Assistant(Agent):
                 rest = (claimf.feed(rest) if rest else "") + claimf.flush()
             if savef:
                 rest = (savef.feed(rest) if rest else "") + savef.flush()
+            if feelf:
+                rest = (feelf.feed(rest) if rest else "") + feelf.flush()
             rest = (toolf.feed(rest) if rest else "") + toolf.flush()
             rest = timef.feed(rest) if timef and rest else rest
             rest += timef.flush() if timef else ""
             if offerf:
                 rest = (offerf.feed(rest) if rest else "") + offerf.flush()
+            if capf:
+                rest = (capf.feed(rest) if rest else "") + capf.flush()
             said.append(rest)
             return rest
 
@@ -4343,6 +5304,7 @@ class Assistant(Agent):
         chunk_id = "othos"
         called = False  # the model made a real tool call this turn
         claimed = False  # the model began "Let me check..." on a turn with no search
+        flushed = False  # the reply reached its sentence limit, and what was said went to the voice
         stream = self._model_stream(chat_ctx, tools, model_settings)
         if isinstance(last, llm.ChatMessage) and last.role == "user" and "web_search" in self._allowed:
             # a turn that may search: the model reads the search tool's instructions first (~10 s on this laptop), so
@@ -4374,6 +5336,12 @@ class Assistant(Agent):
             if mode == "speech":
                 if out := speak(text):
                     yield out
+                if capf and capf.over and not flushed:
+                    flushed = True
+                    yield FlushSentinel()    # the voice holds its last sentence until more comes: say it now
+                if capf and capf.full:
+                    log.info("reply read to %d sentences; the model was stopped", capf.READ)
+                    break            # stop the model writing what won't be said (saves the laptop's processor)
                 continue
 
             held += text
@@ -4382,7 +5350,7 @@ class Assistant(Agent):
                 if len(held.lstrip()) >= check_chars and _TOOL_WORD.match(held) and not _LEAK_START.match(held):
                     log.warning("dropped a tool name the model said as a word: %r", held[:60])
                     held = _TOOL_WORD.sub("", held)
-                if not self._allowed and not called and (claim := _claim_state(held)) != "no":
+                if not (self._allowed - _CODE_ONLY_TOOLS) and not called and not grave and (claim := _claim_state(held)) != "no":
                     # "Let me check..." with no search to run: hold until it's clear, then search for real
                     if claim == "yes":
                         claimed = True
@@ -4395,7 +5363,8 @@ class Assistant(Agent):
                             yield out
                         held = ""
 
-        if mode is None and not claimed and not self._allowed and not called and _claim_state(held, final=True) == "yes":
+        if (mode is None and not claimed and not (self._allowed - _CODE_ONLY_TOOLS) and not called and not grave
+                and _claim_state(held, final=True) == "yes"):
             claimed = True   # a short reply that was only "Let me check."
         if claimed:
             # the model said it was searching, but no search was offered or run (Nov 19 call: "Let me check... Ah, it
@@ -4407,8 +5376,13 @@ class Assistant(Agent):
             q = None if yes or searchgate.why_not(self._user_text) else _searchable(self._user_text, chat_ctx)
             q = q or (_offer_topic(chat_ctx) or self._earlier_local(chat_ctx) if yes else None) \
                 or _earlier_question(chat_ctx, consented=yes and _offered_lookup(chat_ctx))
-            if q and searchgate.self_harm(q):
+            if q and turnguard.blocks("offer_search", q):
                 q = None
+            if not q and (helped := await _help_in_rest(held, stream)):
+                # nothing to search, but the reply goes on to say where to get help: say that
+                yield helped
+                self._gated_q = ""
+                return
             if not q and self._gated_q:
                 # Decision 2: the question wasn't asked as a search; offer it instead of searching unasked
                 self._pending_offer, self._gated_q = self._gated_q, ""
@@ -4449,6 +5423,8 @@ class Assistant(Agent):
         if mode != "leak":
             if rest := speak_rest():
                 yield rest
+            if grave:
+                self._gated_q = ""           # no "Want me to look that up?" here
             if self._gated_q and not called and isinstance(last, llm.ChatMessage) and last.role == "user":
                 # Decision 2: answered from what Othos knows; the offer is said by code (no model time), once
                 if not _OFFERS_LOOKUP.search("".join(said)):
@@ -4564,7 +5540,7 @@ class Assistant(Agent):
 
     async def _web_search(self, query: str, count) -> str:
         user = self._user_text
-        if searchgate.self_harm(query) or searchgate.self_harm(user or ""):
+        if turnguard.blocks("web_search", query, user or ""):
             self._verbatim = True
             log.info("web_search refused: self-harm")
             return "I won't look that up on the web."
@@ -4581,7 +5557,7 @@ class Assistant(Agent):
         if user and not _WEATHER_TOPIC.search(clean):
             # "What are any good recommendations?" after "I'm looking for a butcher in my area": keep the topic,
             # and "near me" / "local" becomes the user's city and state (searchctx.py)
-            clean, topic = searchctx.resolve(clean, user, [t for t in self._recent_user if not searchgate.private(t)],
+            clean, topic = searchctx.resolve(clean, user, [t for t in self._recent_user if not turnguard.blocks("search_context", t)],
                                               HOME_LOCATION,
                                               getattr(self, "_last_subject", ""))
         if (HOME_LOCATION and _WEATHER_TOPIC.search(clean) and not _PLACE_NAMED.search(user or "")
@@ -4594,7 +5570,10 @@ class Assistant(Agent):
             return await self._news_search(*news, count=min(count, 4) if not asked_n else count,
                                            summarize=bool(_SUMMARIZE.search(user)))
         self._news = False
-        as_list = not user or _wants_list(user)
+        offered, self._answer_for = getattr(self, "_answer_for", ""), ""
+        as_list = not user or _wants_list(offered or user)
+        # "a plumber near me" is places, "activities in my area" an answer: _search_style decides (and is tested)
+        place_ask = not as_list and _search_style(user, clean, topic, local_ask, offered or user) == "sites"
         self._last_query = clean  # for "verify that" / "double-check it"
         # recent events (games, scores, elections, "yesterday"...): Tavily's news search,
         # limited to those dates, searched more deeply; "verify" also searches deeply
@@ -4634,14 +5613,14 @@ class Assistant(Agent):
         brave = []
         engine_used = "Tavily"
         if (sources.brave_ready() and not _PRICE_ASK.search(user or clean)
-                and (as_list or local_ask or brave_next or BRAVE_ALL or _tavily_out())):
+                and (as_list or place_ask or brave_next or BRAVE_ALL or _tavily_out())):
             try:
                 brave = await asyncio.wait_for(sources.brave_search(clean, FETCH_N, "pw" if recent else ""), timeout=8)
             except Exception as e:
                 log.info("Brave search failed: %s", e)
         if brave:
             result, engine_used = {"results": brave, "answer": None}, "Brave"
-            as_list = as_list or local_ask   # "butchers near me": a list of places, read out by code
+            as_list = as_list or place_ask   # "butchers near me": a list of places, read out by code
             log.info("search with Brave: %r (%d results)", clean, len(brave))
         else:
             if _tavily_out():
@@ -4715,6 +5694,9 @@ class Assistant(Agent):
         if spoken and topic and not searchctx.answer_fits(topic, spoken):
             log.info("search answer doesn't mention %r; not spoken: %s", topic, spoken[:120])
             spoken = ""      # (Nov 20: hairless cat breeders, answered with the Kennel Club's advice for dogs)
+        if spoken and (weather or _NOW_ASKED.search(clean)) and _dated_past(spoken, datetime.now().date()):
+            log.info("search answer is dated in the past; not read out as now: %s", spoken[:120])
+            spoken = ""
         if spoken and _ABOUT_A_PAGE.search(spoken):
             # "The speaker says they don't use a broadfork...": a summary of one video, not an answer (Nov 20, 8:47 call)
             log.info("search answer describes a page or video; not spoken: %s", spoken[:120])
@@ -5425,7 +6407,7 @@ class Assistant(Agent):
             text: The note, in the user's words.
             tags: Optional keywords.
         """
-        if self._guest:
+        if turnguard.blocks("save_tool", guest=bool(self._guest)):
             # notes are the owner's (guest mode: an extra layer, not proof of who is speaking)
             log.info("note not saved: guest mode is on")
             return "Not saved: notes are only for the owner. Say so briefly."
@@ -5433,9 +6415,18 @@ class Assistant(Agent):
             log.info("note not saved: it looked like a secret")     # never the words
             return ("Not saved: it looked like a password, PIN, card, bank or social security number, and those are "
                     "never kept in notes. Say so briefly, without repeating it.")
+        if turnguard.blocks("save_tool", f"{text} {tags}", self._user_text):
+            # the model can call this tool by itself, with the words changed: the user's own words count too
+            log.info("note not saved: self-harm")                   # never the words
+            return "Not saved. Don't mention notes or saving; answer the user kindly."
         now = datetime.now()
         text = _resolve_dates(text.strip(), now)
-        path = NOTES_DIR / f"{now:%Y-%m-%d-%H%M%S}-{_slug(text)}.md"
+        stem = f"{now:%Y-%m-%d-%H%M%S}-{_slug(text)}"
+        path, n = NOTES_DIR / f"{stem}.md", 1
+        while path.exists():      # the same second and the same opening words: never replace a note
+            n += 1
+            path = NOTES_DIR / f"{stem}-{n}.md"
+        self._last_note = path
         path.write_text(
             f"---\ndate: {now:%Y-%m-%d %H:%M} ({now:%A})\ntags: {_clean_tags(tags)}\n---\n{text}\n",
             encoding="utf-8",
@@ -5458,7 +6449,7 @@ class Assistant(Agent):
             query: A few keywords.
             limit: Max notes, default 5.
         """
-        if self._guest:
+        if turnguard.blocks("notes_read", guest=bool(self._guest)):
             # the owner's notes are never read out with a guest in the room
             log.info("notes not searched: guest mode is on")
             return "Not searched: notes are only for the owner. Say so briefly."
@@ -5511,7 +6502,8 @@ class Assistant(Agent):
                  len(keyword), len(close), ranked[0], ranked[1], min(len(scored), limit))
 
         def fmt(n):
-            return f"[{_when_saved(n['saved'])}] {n['text'][:300]}"
+            gone = (d := notes_intent.note_date(n["text"], n["saved"])) is not None and d < datetime.now().date()
+            return f"[{_when_saved(n['saved'])}] {n['text'][:300]}{' (that date has passed)' if gone else ''}"
 
         if scored:
             return "\n".join(fmt(n) for _, _, n in scored[:limit])
@@ -5589,6 +6581,9 @@ def prewarm(proc: JobProcess):
         log.warning("search client not ready at start: %s", e)
     _embed_client = httpx.AsyncClient()  # for notes meaning search, same reason
     _ssl_context()  # the certificate list, read once (see _llm_client)
+    _env_note = env_audit.warning(BASE_DIR / ".env")   # names of keys still in plain text in .env; never a value
+    if _env_note:
+        log.warning(_env_note)
     # load llama + the embedding model and embed any new notes, in the
     # background so a call can start straight away
     threading.Thread(target=_warm_models, name="warm-models", daemon=True).start()
@@ -5691,18 +6686,8 @@ class _CallOn:
         with _call_on_lock:
             if self not in _calls_on:
                 return False                # already hung up
-            CALL_ON_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = CALL_ON_FILE.with_name(CALL_ON_FILE.name + ".tmp")
-            data = json.dumps({"ts": time.time(), "pid": os.getpid(), "stale_after_s": CALL_ON_STALE_S})
-            try:
-                # whole or not at all: a reader never sees half a file
-                _while_held_open(lambda: (tmp.write_text(data, encoding="utf-8"), os.replace(tmp, CALL_ON_FILE)))
-            except OSError:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            # whole or not at all: a reader never sees half a file (tried again while a worker holds it open)
+            write_atomic(CALL_ON_FILE, json.dumps({"ts": time.time(), "pid": os.getpid(), "stale_after_s": CALL_ON_STALE_S}))
         return True
 
     def clear(self) -> None:
@@ -5829,6 +6814,10 @@ async def entrypoint(ctx: JobContext):
         assistant._workers.heard()
         if ev.is_final:
             assistant._voices.heard(ev.speaker_id, ev.transcript)
+            try:    # "Bye." / "Stop." over Othos's speech: LiveKit would hold it (Nov 27)
+                assistant.busy_word_heard(ev.transcript)
+            except Exception as e:      # noqa: BLE001
+                log.warning("one-word check failed: %s", e)
     session.on("user_input_transcribed", _on_transcribed)
     # gaming mode: watches for listed games and switches the voice model between turns
     monitor = gaming.GamingMonitor(session, _OLLAMA_ROOT, KEEP_ALIVE)
@@ -5869,11 +6858,10 @@ async def entrypoint(ctx: JobContext):
         if not w or _weather_now is not None:
             return
         _weather_now = w
-        base = assistant.instructions if isinstance(assistant.instructions, str) else str(assistant.instructions)
-        await assistant.update_instructions(
-            base + f" Weather now in {WEATHER_LOCATION}: {w['summary']} "
-                   "Don't comment on the weather unless the user brings it up (the reading can be "
-                   "off: 'mostly sunny' while the user saw gray); then use only this, never guess it.")
+        assistant._weather_line = (f" Weather now in {WEATHER_LOCATION}: {w['summary']} "
+                                   "Don't comment on the weather unless the user brings it up (the reading can be "
+                                   "off: 'mostly sunny' while the user saw gray); then use only this, never guess it.")
+        await assistant.update_instructions(assistant._build_instructions())
 
     if WEATHER_LOCATION:
         await use_weather(3.0)

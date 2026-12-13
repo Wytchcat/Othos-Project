@@ -13,10 +13,11 @@ from pathlib import Path
 import download_scan
 import library
 import s3_source
+from library import KINDS
+from othos_common import write_atomic
 
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "state" / "library_window.json"
-KINDS = {".pdf", ".txt", ".md"}
 
 
 def ui_state() -> dict:
@@ -28,9 +29,7 @@ def ui_state() -> dict:
 
 
 def save_ui_state(**kw) -> None:
-    d = {**ui_state(), **kw}
-    STATE.parent.mkdir(exist_ok=True)
-    STATE.write_text(json.dumps(d, indent=2), encoding="utf-8")
+    write_atomic(STATE, json.dumps({**ui_state(), **kw}, indent=2))
 
 
 def expand(paths) -> list[Path]:

@@ -1,11 +1,11 @@
 {
   "_about": "The Smithy (coding worker) settings. Edit in Notepad++, then close and reopen The Smithy. It runs on the CPU only and independently of voice Othos and of Firestarter (they take turns on the CPU when both have work).",
   "_backend": "Which program runs the Smithy's model: \"ollama\" or \"llama-server\" (llama.cpp, or ik_llama.cpp). The model switcher in The Smithy app changes the model below.",
-  "backend": "ollama",
-  "_llama_server": "Only used when backend is llama-server. exe = path to llama-server.exe; models_dir = folder of .gguf files. Started with -ngl 0 and the graphics card hidden. Port 11438 (Firestarter's llama-server uses 11437).",
+  "backend": "llama-server",
+  "_llama_server": "Only used when backend is llama-server. exe = \"newest\" (the highest Documents\\llama.cpp\\bNNNNN build) or a path to llama-server.exe to pin one; models_dir = folder of .gguf files. Started with -ngl 0 and the graphics card hidden. Port 11438 (Firestarter's llama-server uses 11437).",
   "llama_server": {
-    "exe": "",
-    "models_dir": "",
+    "exe": "newest",
+    "models_dir": "../models",
     "port": 11438,
     "extra_args": [
       "-fa",
@@ -20,7 +20,7 @@
   },
   "_models": "qwen2.5-coder:3b is the stand-in for a small PC (this laptop, 16 GB RAM). On a bigger PC (the new build: 12-core CPU, 128 GB RAM; The Smithy still runs on the CPU only): code = Qwen3-Coder 30B-A3B (name as in ollama list).",
   "models": {
-    "code": "qwen2.5-coder:3b"
+    "code": "qwen2.5-coder-3b"
   },
   "_threads": "CPU threads per task. The Smithy and Firestarter take turns (never side by side), so each gets all of these. Small PC (this laptop): 4, leaving the rest for voice Othos. Bigger PC (the new build, 12 cores): about 10.",
   "num_thread": 4,
@@ -41,8 +41,20 @@
     }
   },
   "keep_alive": "10m",
-  "_context_tokens": "How much the model can read at once. Small PC (this laptop): 8192. Bigger PC (the new build): 32768 (builds see more of the files already written).",
-  "context_tokens": 8192,
+  "_context_tokens": "How much the model can read at once. Small PC (this laptop): 32768 (Nov 15: what qwen2.5-coder:3b reads, about 3 GB with the model; a long step can take 5-10 min before its first word; steps still too long are made smaller, the other files as outlines). Bigger PC (the new build): 32768 (builds see more of the files already written).",
+  "context_tokens": 32768,
+  "_local_read_seconds": "How long to wait for this PC's model to start answering a step. A long step on this laptop can take over 10 minutes (Nov 15).",
+  "local_read_seconds": 3600,
+  "_sandbox_tests": "A build's test files run in a throwaway, offline Windows Sandbox (smithy_sandbox.py). Turned on Nov 14.",
+  "sandbox_tests": true,
+  "_sandbox_fix_rounds": "How many fix-and-test-again rounds after a failed Sandbox test run (default 1). Set to 3 on Nov 16 (the user: \"Yes, do both\"): a test run takes about a minute now.",
+  "sandbox_fix_rounds": 3,
+  "_run_hours_max": "A run of a task stops after this many hours, in plain words, keeping its files (default 4; 0 = off). Nov 20, the user: \"do all five\".",
+  "run_hours_max": 4,
+  "_escalate_min_b": "When a fix round makes the tests worse, the next round (once per run) goes only to models at least this many billion parameters (default 70).",
+  "escalate_min_b": 70,
+  "_conflict_check": "Before tests are written from a request, a model lists the things in it that can't both be true; they're shown in the result (off unless true).",
+  "conflict_check": true,
   "poll_seconds": 5,
   "game_check_seconds": 10,
   "max_job_minutes": 30,
@@ -50,6 +62,8 @@
   "max_build_minutes": 180,
   "_max_build_files": "The most files one build may plan (the README is extra).",
   "max_build_files": 20,
+  "build_ask_first": true,
+  "build_ask_wait_hours": 0,
   "_edit_min_chars": "In a new version of a build, an earlier file at least this long (characters) is changed by find/replace edits that the Smithy applies itself, so lines it wasn't asked to change stay exactly as they were. Shorter files are written again. 0 turns edits off.",
   "edit_min_chars": 4000,
   "max_attempts": 2,
@@ -67,17 +81,35 @@
     "models": {
       "anthropic": "claude-opus-5-5",
       "deepseek": "deepseek-chat",
-      "mistral": "codestral-latest"
+      "mistral": "codestral-latest",
+      "nvidia": "nvidia/nemotron-3-ultra-550b-a55b",
+      "puter": "openai/gpt-oss-120b",
+      "openrouter": "openai/gpt-oss-120b"
     },
     "accept_data_use": [],
     "max_tokens_per_task": 200000,
+    "auto_task_tokens": true,
+    "auto_task_tokens_max": 1700000,
     "max_tokens_per_day": 1000000,
-    "prices": {},
+    "prices": {
+      "cerebras": [
+        0.35,
+        0.75
+      ],
+      "huggingface": [
+        0.35,
+        0.95
+      ],
+      "openrouter": [
+        0.35,
+        0.95
+      ]
+    },
     "max_usd_per_day": 2.0,
     "local_urls": {
       "lmstudio": "http://127.0.0.1:1234/v1"
     },
     "switch_order": [],
-    "when_all_out": "ask"
+    "when_all_out": "local"
   }
 }

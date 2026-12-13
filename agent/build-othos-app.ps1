@@ -1,6 +1,7 @@
 # Builds app\Othos.exe from app\Othos.cs with the C# compiler that comes with
-# Windows, then puts one "Othos" shortcut on the Desktop and in the Start menu
-# (replacing the old separate Start Othos / Stop Othos shortcuts).
+# Windows, then puts one "Othos" shortcut in the Start menu (replacing the old separate
+# Start Othos / Stop Othos shortcuts). The Desktop gets one only on the first install or when
+# Othos has moved: a rebuild never puts back one the user deleted.
 # Run again after changing Othos.cs. Close the Othos window first.
 $A   = $PSScriptRoot
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -26,10 +27,14 @@ if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 "built $A\app\Othos.exe"
 
 $ws = New-Object -ComObject WScript.Shell
-foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
+$desktop = [Environment]::GetFolderPath('Desktop'); $programs = [Environment]::GetFolderPath('Programs')
+$first = -not (Test-Path "$programs\Othos.lnk")     # CreateShortcut only reads one that is there already
+$moved = (-not $first) -and ($ws.CreateShortcut("$programs\Othos.lnk").TargetPath -ne "$A\app\Othos.exe")
+foreach ($dir in @($desktop, $programs)) {
     foreach ($old in "Start Othos.lnk", "Stop Othos.lnk") {
         if (Test-Path "$dir\$old") { Remove-Item "$dir\$old"; "removed $dir\$old" }
     }
+    if ($dir -eq $desktop -and -not ($first -or $moved)) { continue }
     $lnk = $ws.CreateShortcut("$dir\Othos.lnk")
     $lnk.TargetPath = "$A\app\Othos.exe"
     $lnk.WorkingDirectory = $A

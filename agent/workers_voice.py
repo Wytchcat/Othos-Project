@@ -27,6 +27,7 @@ how-to", which queues Firestarter's write-up (when Firestarter is installed and 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -35,7 +36,9 @@ import time
 from pathlib import Path
 
 import howto_recorder
+import ownerpin
 import smithy_jobs
+import smithy_plan
 try:                                             # the Smithy's check task: left out of the shared copy
     import smithy_rea
 except ImportError:
@@ -56,6 +59,21 @@ except ImportError:
     HAS_FIRESTARTER = False
 INSTALLED = [SMITHY, FIRESTARTER] if HAS_FIRESTARTER else [SMITHY]
 NO_FIRESTARTER = "Firestarter isn't installed in this copy of Othos; only the Smithy is."
+
+
+@contextlib.contextmanager
+def _as_worker(name: str):
+    """worker_cloud's checks counted as that worker's own use while inside (max_tokens_per_day counts each worker's
+    own calls since a038dea). This runs in Othos's process, where no worker is set, so a voice start naming a
+    provider was checked against the provider's total (Nov 27: Cerebras at 1,008,322 against the Smithy's
+    1,000,000, a start the Smithy itself would run). The worker set before is put back after."""
+    task = getattr(worker_cloud, "_TASK", None)
+    before = task.get("worker", "") if isinstance(task, dict) else ""
+    worker_cloud.set_worker(name)
+    try:
+        yield
+    finally:
+        worker_cloud.set_worker(before)
 
 log = logging.getLogger("othos")
 NOTEPAD_PP = r"C:\Program Files\Notepad++\notepad++.exe"
@@ -499,6 +517,7 @@ class WorkersVoice:
         # True while guest mode is on (agent.py sets it before each turn): Smithy tasks aren't started by voice
         # then. A small extra layer only: Othos can't tell voices apart (precept 2, Nov 21)
         self.guest_on = False
+        self.pin_wait: dict | None = None                           # a site task waiting for the owner's PIN
         self._asked_out: set[tuple[str, int]] = set()                # asked once per task
         self._announcer: asyncio.Task | None = None
         self.howto = howto_recorder.Recorder()                      # picks up a recording left running
@@ -660,8 +679,12 @@ class WorkersVoice:
             params = jt.check({"folder": str(folder)})
         except ValueError as e:
             return f"I can't write that up: {e}."
-        job_id = q.add("howto", params, requested_by="voice", title=f"the how-to guide: {self.howto_title(folder)}")
-        return f"{_name(q, job_id)} is writing it up as a guide."
+        title = f"the how-to guide: {self.howto_title(folder)}"
+
+        def write_up() -> str:
+            job_id = q.add("howto", params, requested_by="voice", title=title)
+            return f"{_name(q, job_id)} is writing it up as a guide."
+        return self._pin_hold(q, write_up) or write_up()
 
     @staticmethod
     def howto_title(folder) -> str:
@@ -747,7 +770,8 @@ class WorkersVoice:
             params = jt.check(raw)
             if provider:                                   # checked now, so the user hears why straight away
                 cfg = worker_shared.load_json(Path(__file__).parent / ("smithy.json" if target == "smithy" else "worker.json"))
-                worker_cloud.pick(cfg, {"provider": provider}, kind)
+                with _as_worker(q.key):                    # that worker's own daily count, as it will run it
+                    worker_cloud.pick(cfg, {"provider": provider}, kind)
                 params["provider"] = provider
         except ValueError as e:
             return f"I can't start that: {e}."
@@ -771,10 +795,44 @@ class WorkersVoice:
         return ("I can only start Smithy tasks for the owner." if q.key == "smithy"
                 else "I can only start site tasks for the owner.")
 
+    def _pin_hold(self, q: Queue, do) -> str | None:
+        """With an owner PIN set, a site task started by voice waits until the PIN is typed in the Othos window (never
+        spoken: any voice reaches this). Returns what to say, or None when no PIN is needed. `do` queues it later;
+        agent.py waits for the PIN and calls pin_done (the user, Nov 25: "Go ahead and build it"; Firestarter's note,
+        Nov 22). Smithy tasks are The Smithy's change request, not this."""
+        if q.key == "smithy" or not ownerpin.needs_pin("site_task"):
+            return None
+        if self.pin_wait:
+            ownerpin.cancel(self.pin_wait["rid"])      # a newer start replaces one still waiting
+        self.pin_wait = {"rid": ownerpin.request("site_task"), "q": q, "do": do}
+        log.info("a site task waits for the owner's PIN")
+        return "That needs the owner's PIN. Type it in the Othos window."
+
+    def pin_done(self) -> str:
+        """The owner's PIN approved the waiting site task: queue it now (guest mode checked again)."""
+        wait, self.pin_wait = self.pin_wait, None
+        if wait is None:
+            return ""
+        if refused := self._guest_refusal(wait["q"]):
+            return refused
+        return wait["do"]()
+
+    def pin_dropped(self) -> None:
+        """No PIN came in time: the waiting site task is dropped, never queued."""
+        wait, self.pin_wait = self.pin_wait, None
+        if wait is not None:
+            ownerpin.cancel(wait["rid"])
+
     def _queue_it(self, q: Queue, kind: str, params: dict, provider: str | None, opened: bool = False,
                   parent_id: int | None = None) -> str:
         if refused := self._guest_refusal(q):
             return refused          # the last line: every voice-started task comes through here
+        if held := self._pin_hold(q, lambda: self._queue_now(q, kind, params, provider, opened, parent_id)):
+            return held
+        return self._queue_now(q, kind, params, provider, opened, parent_id)
+
+    def _queue_now(self, q: Queue, kind: str, params: dict, provider: str | None, opened: bool = False,
+                   parent_id: int | None = None) -> str:
         jt = REGISTRIES[q.key][kind]
         if parent_id is not None:
             new_id = q.add(kind, params, requested_by="voice", title=jt.title(params), parent_id=parent_id)
@@ -783,7 +841,7 @@ class WorkersVoice:
         via = f", using {worker_cloud.PROVIDERS[provider].spoken}" if provider else ""
         said = (f"Opening {q.app}. " if opened else "") + f"{_name(q, job_id)}, {jt.title(params)}, is queued for {q.name}{via}."
         if q.key == "smithy" and kind in ("build", "joomla") and not provider:
-            note = smithy_jobs.cloud_note(worker_shared.load_json(Path(__file__).parent / "smithy.json"))
+            note = smithy_plan.cloud_note(worker_shared.load_json(Path(__file__).parent / "smithy.json"))
             if note:
                 said += " " + note
         return said
@@ -1173,8 +1231,10 @@ class WorkersVoice:
             self.pending_open = {"q": q, "kind": "followup", "params": params, "provider": None,
                                  "parent_id": job_id}
             return _start_offer(q, jt.title(params), params, None)
-        new_id = q.add("followup", params, requested_by="voice", title=jt.title(params), parent_id=job_id)
-        return f"{_name(q, new_id)} is queued: {jt.title(params)}."
+        def ask() -> str:
+            new_id = q.add("followup", params, requested_by="voice", title=jt.title(params), parent_id=job_id)
+            return f"{_name(q, new_id)} is queued: {jt.title(params)}."
+        return self._pin_hold(q, ask) or ask()
 
     def _ask_mark(self, who: str | None, job_id: int, verdict: str) -> str:
         got = self._pick(who, job_id)

@@ -3,8 +3,7 @@
 Takes a task's last Sandbox test run (the files it tested and what the tests printed) and runs only The Smithy's own
 decisions on it, with no model and nothing run: which files each failing test's fix would go to, whether a test that
 fails calls a file that gets no fix, which build problems hold the build back, and how the locked and judged tests
-stand. Seconds instead of a 30-minute run (Nov 17, the user: "a different angle of attack"; task 58 lost three runs
-to fixes sent to the wrong file, each found only after the run failed).
+stand. Seconds instead of a 30-minute run, so a fix sent to the wrong file is found before a run (task 58).
 """
 from __future__ import annotations
 
@@ -13,8 +12,11 @@ import json
 import re
 from pathlib import Path
 
+import smithy_buildcheck
 import smithy_diagnose
 import smithy_jobs as sj
+import smithy_plan
+import smithy_verify
 from worker_queue import SMITHY
 
 _FAILED = re.compile(r"(?m)^(?:FAIL|ERROR): (\w+)")
@@ -43,7 +45,7 @@ def _payload(job_id: int) -> dict:
 
 
 def _calls_by_test(folder: Path, test: str, failing: list[str], code: list[str]) -> dict[str, list[str]]:
-    return {n: sj._called_files(folder, test, [n], code) for n in failing}
+    return {n: smithy_verify._called_files(folder, test, [n], code) for n in failing}
 
 
 def replay(job_id: int, run: int | None = None) -> str:
@@ -80,15 +82,15 @@ def replay(job_id: int, run: int | None = None) -> str:
             out.append(f"- `{t}`: passed")
             continue
         out.append(f"- `{t}`: failed ({len(failing)} failing: {', '.join(failing) or 'none named'})")
-        named = sj.fix_files(folder, t, printed, code, same)
+        named = smithy_verify.fix_files(folder, t, printed, code, same)
         code_wrong = [n for n in failing if n in code_side]
-        named = sj.fix_files_judged(folder, t, named, code, same, any(n in wrong for n in failing), code_wrong,
-                                    any(n not in code_wrong for n in failing))
+        named = smithy_verify.fix_files_judged(folder, t, named, code, same, any(n in wrong for n in failing),
+                                               code_wrong, any(n not in code_wrong for n in failing))
         sent = named[:4]
         out.append(f"  - the fix would go to: {', '.join(sent) or 'nothing'}"
                    + (f" (and not: {', '.join(named[4:])}, past the 4 a round asks)" if named[4:] else ""))
         if code_wrong and all(sj._is_test(r) for r in sent):
-            # Nov 18, task 60: a test judged "code is wrong" had its fix sent only to its own locked test file
+            # a test judged "code is wrong" must not have its fix sent only to its own locked test file (task 60)
             warnings.append(f"{', '.join(f'`{n}`' for n in code_wrong)} judged \"the code is wrong\", but the fix "
                             f"would go only to test files: {', '.join(sent) or 'nothing'}")
         for n, files in _calls_by_test(folder, t, failing, code).items():
@@ -105,22 +107,23 @@ def replay(job_id: int, run: int | None = None) -> str:
             if bad:
                 warnings.append(f"{t}'s code fix would go to a test file: {', '.join(bad)}")
         # a file a code-judged test calls may be opened for its fix, though the plan keeps it the same
-        opened = {r for n in code_wrong for r in sj._called_files(folder, t, [n], code)}
+        opened = {r for n in code_wrong for r in smithy_verify._called_files(folder, t, [n], code)}
         if [r for r in sent if r in same and r not in opened]:
             warnings.append(f"`{t}`'s fix would go to a file the plan keeps the same: "
                             + ", ".join(r for r in sent if r in same and r not in opened))
 
     # 2. the build check: what holds it back, and what's only unused code
-    stdlib_only = bool(sj._STDLIB_ONLY.search(p.get("request", "")))
-    net_ok = sj.net_ok_for(p.get("request", "") + "\n" + p.get("change", ""))
+    stdlib_only = bool(smithy_plan._STDLIB_ONLY.search(p.get("request", "")))
+    net_ok = smithy_buildcheck.net_ok_for(p.get("request", "") + "\n" + p.get("change", ""))
     problems, _ = sj.build_problems(folder, code, stdlib_only, net_ok)
-    dead = [x for x in problems if sj._DEAD_CODE.match(x)]
-    real = [x for x in problems if not sj._DEAD_CODE.match(x)]
+    dead = [x for x in problems if smithy_buildcheck._DEAD_CODE.match(x)]
+    real = [x for x in problems if not smithy_buildcheck._DEAD_CODE.match(x)]
     out += ["", f"**Build check:** {len(real)} problem{'s' if len(real) != 1 else ''}"
             + (f", {len(dead)} unused code (doesn't hold the build)" if dead else "")]
     out += [f"- {x}" for x in real[:15]]
-    if sj.blocks_tests(real):
-        warnings.append(f"{len(sj.blocks_tests(real))} build problem(s) would stop the Sandbox tests running")
+    if smithy_buildcheck.blocks_tests(real):
+        warnings.append(f"{len(smithy_buildcheck.blocks_tests(real))} build problem(s) would stop the Sandbox tests "
+                        "running")
 
     # 3. tests that keep failing, and how they're judged
     hist = SMITHY.results_dir / f"{job_id:05d}-history.jsonl"

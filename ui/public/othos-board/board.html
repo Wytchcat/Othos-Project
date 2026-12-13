@@ -130,6 +130,9 @@ function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a
 const rnd = mulberry32(seed);
 const R=(a,b)=>a+rnd()*(b-a);
 
+// Othos: ?nohud=1 hides the text frame (name, clock, corners) so a still of the bare board
+// can be captured for the start screen (public/othos-board/start-still.webp)
+if(Q.get("nohud")==="1")document.querySelector(".hud").style.display="none";
 AV.init({});
 AV.ready(a=>{
   document.title = a.label + " Neural Link";

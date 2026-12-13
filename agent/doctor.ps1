@@ -46,6 +46,10 @@ if (Test-Path "$Ui\node_modules") { Ok "Othos-ui packages installed" } else { Ba
 Head "Settings"
 $envPath = Join-Path $A ".env"
 $e = Read-Env $envPath
+# keys moved into the encrypted store (env_import.py) are no longer in .env: count them as set (names only, never values)
+if (Test-Path $venvPy) {
+    foreach ($n in @(& $venvPy (Join-Path $A "env_import.py") --present 2>$null)) { if ($n -and -not $e[$n]) { $e[$n] = "(saved)" } }
+}
 $speech = if ($e["OTHOS_SPEECH"]) { $e["OTHOS_SPEECH"].ToLower() } else { "cloud" }
 if (-not (Test-Path $envPath)) {
     # one cause, one line: without .env every key below would be empty too

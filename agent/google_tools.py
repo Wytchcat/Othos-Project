@@ -36,7 +36,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
-HERE = Path(__file__).resolve().parent
+from othos_common import load_env, write_atomic
+
 STORE = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Othos" / "google.dat"
 _ENTROPY = b"Othos Google sign-in v1"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -57,14 +58,6 @@ class GoogleError(RuntimeError):
 
 
 # ---------------------------------------------------------------- settings and the saved sign-in
-def load_env() -> None:
-    try:
-        from dotenv import load_dotenv
-        load_dotenv(HERE / ".env", override=False)
-    except ImportError:
-        pass
-
-
 def client() -> tuple[str, str]:
     return (os.getenv("GOOGLE_CLIENT_ID") or "").strip(), (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip()
 
@@ -103,10 +96,7 @@ def saved() -> dict:
 
 
 def _save(d: dict) -> None:
-    STORE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STORE.with_suffix(".tmp")
-    tmp.write_text(base64.b64encode(_dpapi(True, json.dumps(d).encode("utf-8"))).decode("ascii"), encoding="ascii")
-    tmp.replace(STORE)
+    write_atomic(STORE, base64.b64encode(_dpapi(True, json.dumps(d).encode("utf-8"))).decode("ascii"), encoding="ascii")
 
 
 def status() -> dict:

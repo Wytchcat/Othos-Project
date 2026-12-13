@@ -15,6 +15,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from othos_common import write_atomic
+
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "state" / "humor.json"
 EVENTS = HERE / "state" / "humor-events.jsonl"
@@ -89,9 +91,7 @@ def load(path: Path | None = None) -> dict:
 
 
 def save(state: dict, path: Path | None = None) -> None:
-    p = path or STATE
-    p.parent.mkdir(exist_ok=True)
-    p.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    write_atomic(path or STATE, json.dumps(state, indent=2))
 
 
 def apply(state: dict, kinds: list[str]) -> tuple[dict, str]:

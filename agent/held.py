@@ -19,6 +19,8 @@ import json
 import re
 from pathlib import Path
 
+from othos_common import sentences, write_atomic
+
 HERE = Path(__file__).resolve().parent
 STATE = HERE / "state" / "held.json"
 DEFAULTS = {"permanent_disability": False, "pronouns": [], "asked_pronouns": False, "name": "", "never_say": [],
@@ -44,9 +46,11 @@ _IDENTITY = re.compile(r"\bi(?:'m| am) (?:an? )?(?:non-?binary|enby|genderfluid|
 _SETS = {"she": "she/her", "he": "he/him", "they": "they/them", "it": "it/its", "xe": "xe/xem", "ze": "ze/hir"}
 _OBJECTS = {"her", "him", "them", "its", "xem", "hir"}
 _GLUE = {"and", "or", "also", "both", "&"}
+_ASIDE_END = re.compile(r",?\s*\b(?:by the way|btw|please|thanks|thank you|if that'?s (?:ok|okay|alright|all right)|"
+                        r"just so you know|from now on)\s*$", _I)
 
 # a name: one capitalised word ("Jo", "Mary-Ann", "O'Neil"), never one of these
-_N = r"[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?"
+_N = r"[A-Z][a-z]+(?:[-'](?!(?:s|d|ll|re|ve)\b)[A-Z]?[a-z]+)?"   # Ann-Marie; never "Dee's", "Sam'll"
 _NOT_NAMES = {
     "I", "The", "A", "An", "My", "Her", "His", "Their", "She", "He", "They", "It", "We", "You", "This", "That", "Please",
     "Actually", "Hi", "Hello", "Hey", "Good", "Okay", "Ok", "Yes", "No", "And", "But", "So", "Well", "Othos", "Now",
@@ -88,7 +92,9 @@ name_ok = _name_ok
 def _pronoun_sets(rest: str, strong: bool) -> list[str]:
     """['she/her', 'they/them'] from "she and they", "she/they", "xe/xem"; [] when the words aren't just pronouns."""
     out: list[str] = []
-    words = re.findall(r"[a-z]+(?:/[a-z]+)?|&", rest.lower())
+    # "I use she/they pronouns, by the way.": the word "pronouns" and a closing aside aren't more pronouns
+    rest = _ASIDE_END.sub("", rest)
+    words = [w for w in re.findall(r"[a-z]+(?:/[a-z]+)?|&", rest.lower()) if w not in ("pronoun", "pronouns")]
     if not words:
         return []
     for w in words:
@@ -109,10 +115,6 @@ def _pronoun_sets(rest: str, strong: bool) -> list[str]:
         else:
             return []                                   # "it for work", "Linux", "Becky": not pronouns
     return list(dict.fromkeys(out))
-
-
-def _sentences(text: str) -> list[str]:
-    return [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
 
 
 def _people_said(text: str, state: dict) -> list[str]:
@@ -139,7 +141,7 @@ def _people_said(text: str, state: dict) -> list[str]:
     if any(k.startswith("person_pron:") for k in kinds):
         return kinds
     # noticed from how the user talks: "My friend Sam said she would come" (one person in the sentence only)
-    for s in _sentences(text):
+    for s in sentences(text):
         intro = {m.group("n") for m in _REL_NAME.finditer(s) if _name_ok(m.group("n"))}
         words = re.findall(_N, s)
         first = s.split()[0] if s.split() else ""
@@ -221,9 +223,7 @@ def load(path: Path | None = None) -> dict:
 
 
 def save(state: dict, path: Path | None = None) -> None:
-    p = path or STATE
-    p.parent.mkdir(exist_ok=True)
-    p.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    write_atomic(path or STATE, json.dumps(state, indent=2))
 
 
 def _say(sets: list[str]) -> str:
