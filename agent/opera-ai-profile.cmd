@@ -1,5 +1,5 @@
 @echo off
-rem Starts Opera with the AI-only profile (never Rebecca's everyday one) and a debug port open on this computer only.
+rem Starts Opera with the AI-only profile (never the user's everyday one) and a debug port open on this computer only.
 rem Run it only when you want the AI browser; close that Opera window to close the port.
 set "OPERA=%LOCALAPPDATA%\Programs\Opera\opera.exe"
 set "PROFILE=%USERPROFILE%\opera-ai\profile"
