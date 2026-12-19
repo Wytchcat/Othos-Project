@@ -67,11 +67,22 @@ function Start-Hidden($name, $workDir, $cmdLine) {
     $script:pids += $p.Id
 }
 
+# Which engines voice-llm.json asks for (Dec 18, Ollama removal): the conversation on llama-server ("backend") and the
+# notes, camera and gaming-mode models on their own llama-servers ("other_models", the default). Ollama is started only
+# when one of them still says "ollama".
+$onLlamaServer = $false; $othersOnOllama = $false
+try {
+    $vl = Get-Content "$AgentDir\voice-llm.json" -Raw -Encoding utf8 | ConvertFrom-Json
+    $onLlamaServer = ($vl.backend -eq "llama-server")
+    $othersOnOllama = ("$($vl.other_models)".ToLower() -eq "ollama")
+} catch { }
+$needOllama = (-not $onLlamaServer) -or $othersOnOllama
+
 # No llama tray icon while Othos runs: close only Ollama's tray app. Its model server
 # keeps running (models stay loaded), and Stop Othos leaves Ollama alone.
-Stop-Process -Name "ollama app" -Force -ErrorAction SilentlyContinue
+if ($needOllama) { Stop-Process -Name "ollama app" -Force -ErrorAction SilentlyContinue }
 function Test-Ollama { try { $c = New-Object Net.Sockets.TcpClient("127.0.0.1", 11434); $c.Close(); $true } catch { $false } }
-if (-not (Test-Ollama)) {
+if ($needOllama -and -not (Test-Ollama)) {
     # Ollama wasn't running at all: start its server hidden (no icon). Not in pids.txt,
     # so Stop Othos leaves it running.
     $OllamaDir = "$env:LOCALAPPDATA\Programs\Ollama"
@@ -85,9 +96,7 @@ if (-not (Test-Ollama)) {
 # Warm the Ollama model in the background (fails quietly if Ollama is not running).
 # Not when voice-llm.json puts the conversation on llama-server: the agent starts that and
 # would only unload Ollama's copy again.
-$onLlamaServer = $false
-try { $onLlamaServer = ((Get-Content "$AgentDir\voice-llm.json" -Raw -Encoding utf8 | ConvertFrom-Json).backend -eq "llama-server") } catch { }
-if (-not $onLlamaServer) {
+if ($needOllama -and -not $onLlamaServer) {
     $body = '{\"model\":\"' + $OllamaModel + '\",\"keep_alive\":\"-1m\"}'
     Start-Process curl.exe -WindowStyle Hidden `
         -ArgumentList "-s http://127.0.0.1:11434/api/generate -d `"$body`""

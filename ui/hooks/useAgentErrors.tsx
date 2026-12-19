@@ -1,4 +1,4 @@
-import { ReactNode, useEffect } from 'react';
+import { ReactNode, useEffect, useRef } from 'react';
 import { toast as sonnerToast } from 'sonner';
 import { useAgent, useSessionContext } from '@livekit/components-react';
 import { WarningIcon } from '@phosphor-icons/react';
@@ -24,13 +24,26 @@ function toastAlert(toast: ToastProps) {
   );
 }
 
+// Othos hangs up by closing the room, and the page can hear "the agent left" just before it hears the call has
+// ended (Dec 17 call: a voice goodbye showed "Agent left the room unexpectedly"). So wait a moment first: a call
+// that ends by itself drops the notice, a real failure still shows it.
+const FAILURE_WAIT_MS = 1_500;
+
 export function useAgentErrors() {
   const agent = useAgent();
   const { isConnected, end } = useSessionContext();
+  const failed = isConnected && agent.state === 'failed';
+  // read when the wait is over, so a re-render doesn't start the wait again
+  const latest = useRef({ agent, end });
+  useEffect(() => {
+    latest.current = { agent, end };
+  });
 
   useEffect(() => {
-    if (isConnected && agent.state === 'failed') {
-      const reasons = agent.failureReasons;
+    if (!failed) return;
+
+    const timer = setTimeout(() => {
+      const reasons = latest.current.agent.failureReasons ?? [];
 
       toastAlert({
         title: 'Session ended',
@@ -49,7 +62,9 @@ export function useAgentErrors() {
         ),
       });
 
-      end();
-    }
-  }, [agent, isConnected, end]);
+      latest.current.end();
+    }, FAILURE_WAIT_MS);
+
+    return () => clearTimeout(timer);
+  }, [failed]);
 }

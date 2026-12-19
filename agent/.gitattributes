@@ -1,2 +1,2 @@
-# git hooks are shell scripts: keep Unix line endings on every clone
-githooks/* text eol=lf
+test-logs/*.jsonl merge=union
+test-logs/*.md merge=union

@@ -70,7 +70,7 @@ def load_config(path: Path = CONFIG_PATH) -> Config:
              for g in raw.get("games", []) if g.get("enabled", True) and g.get("process")]
     return Config(
         check_seconds=float(raw.get("check_seconds", 10)),
-        normal_model=raw.get("normal_model") or os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
+        normal_model=raw.get("normal_model") or os.getenv("LLM_MODEL") or os.getenv("OLLAMA_MODEL") or "llama3.2:3b",
         gaming_model=raw.get("gaming_model") or "othos-gaming",
         profiles=raw.get("profiles", {}),
         override_profile=raw.get("override_profile", "gpu-heavy"),
@@ -173,6 +173,9 @@ class GamingMonitor:
         self.cpu_llm = None  # the agent's LLM object for gaming_model (set in entrypoint)
         # False when the normal model runs on llama-server (llm_server.py): then Ollama never loads or unloads it
         self.normal_on_ollama = True
+        # where gaming mode's own model runs: "ollama" (as before) or "llama-server" (its own server on the processor
+        # only, started and stopped here; the agent sets this when voice-llm.json "other_models" says so)
+        self.engine = "ollama"
         self._override_game: str | None = None  # game running when the override was set
         self._task: asyncio.Task | None = None
 
@@ -280,6 +283,16 @@ class GamingMonitor:
             log.warning("gaming mode: Ollama call for %s failed: %s", model, e)
             return False
 
+    async def _gaming_model(self, load: bool) -> bool:
+        """Load or unload gaming mode's model on whichever engine runs it."""
+        if self.engine == "llama-server":
+            import llm_server
+            if load:
+                return await asyncio.to_thread(llm_server.other_start, "gaming", self.cfg.normal_model, 120.0)
+            await asyncio.to_thread(llm_server.other_stop, "gaming")
+            return True
+        return await self._ollama(self.cfg.gaming_model, self.keep_alive if load else 0)
+
     # Unload first, then load: the two are never in memory together, and on the laptop
     # (where othos-gaming is llama3.2:3b with CPU settings, sharing one model file)
     # unloading llama3.2 afterwards also unloaded the gaming model that had just loaded.
@@ -287,7 +300,7 @@ class GamingMonitor:
         t = time.monotonic()
         if self.normal_on_ollama:
             await self._ollama(self.cfg.normal_model, 0)   # free its memory / VRAM for the game
-        if not await self._ollama(self.cfg.gaming_model, self.keep_alive):
+        if not await self._gaming_model(True):
             # fall back to the normal model rather than breaking the call
             self.failed_gaming_model = True
             log.warning("gaming mode: %s didn't load; back on %s", self.cfg.gaming_model, self.cfg.normal_model)
@@ -298,7 +311,7 @@ class GamingMonitor:
 
     async def _to_normal_model(self) -> None:
         t = time.monotonic()
-        await self._ollama(self.cfg.gaming_model, 0)
+        await self._gaming_model(False)
         if self.normal_on_ollama:
             await self._ollama(self.cfg.normal_model, self.keep_alive)
         log.info("gaming mode: voice back on %s in %.1f s", self.cfg.normal_model, time.monotonic() - t)

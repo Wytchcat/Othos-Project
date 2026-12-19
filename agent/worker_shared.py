@@ -229,6 +229,10 @@ def redact(text: str) -> str:
 
 # ---------------------------------------------------------------- settings
 def load_json(path: Path) -> dict:
+    path = Path(path)
+    example = path.with_name(path.stem + ".example.json")
+    if path.name == "worker.json" and not path.exists() and example.exists():   # first run: start from the starter copy
+        path.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 

@@ -23,6 +23,7 @@ file is kept as NAME.old until the new one has loaded once (worker_backend.py). 
     model_fetch.py files REPO          -> JSON list of .gguf files (size, sha256)
     model_fetch.py target              -> JSON: backend, folder, free bytes
     model_fetch.py hf REPO FILE        -> download (progress lines)
+    model_fetch.py hf-voice REPO FILE MODEL -> download into voice Othos's voice-models folder for MODEL (Dec 17)
     model_fetch.py ollama NAME         -> ollama pull (progress lines)
     model_fetch.py url HTTPS_URL       -> download a .gguf (progress lines)
 """
@@ -268,17 +269,24 @@ def _vet(part: Path, label: str) -> None:
         emit(event="progress", done=0, total=0, status=r["detail"])
 
 
-def get_hf(repo: str, name: str) -> None:
+def voice_dir(model: str) -> Path:
+    """Voice Othos's own folder for a model (the same name llm_server.own_gguf looks in)."""
+    return Path.home() / "Documents" / "llama.cpp" / "voice-models" / "".join(
+        c if c.isalnum() or c in ".-_" else "-" for c in model.lower())
+
+
+def get_hf(repo: str, name: str, dest_dir: Path | None = None) -> None:
     entry = next((e for e in files(repo) if e["name"] == name), None)
     if entry is None:
         raise ValueError(f"{name} isn't a .gguf file in {repo}")
     c = cfg()
-    if c.get("backend", "ollama") == "ollama" and len(entry["files"]) == 1:
+    if dest_dir is None and c.get("backend", "ollama") == "ollama" and len(entry["files"]) == 1:
         tag = entry["quant"] or "latest"
         pull_ollama(f"hf.co/{repo}:{tag}", allow_hf=True)
         return
-    folder = models_dir(c)
-    llama = c.get("backend", "ollama") != "ollama"
+    folder = dest_dir or models_dir(c)
+    folder.mkdir(parents=True, exist_ok=True)
+    llama = dest_dir is not None or c.get("backend", "ollama") != "ollama"
     updating: list[Path] = []
     for i, (path, size, sha) in enumerate(zip(entry["files"], entry["sizes"], entry["sha256"]), 1):
         dest = folder / Path(path).name
@@ -379,6 +387,8 @@ def main(argv: list[str]) -> int:
             print(json.dumps(target()))
         elif cmd == "hf":
             get_hf(args[0], args[1])
+        elif cmd == "hf-voice":         # REPO FILE MODEL: into voice Othos's own voice-models folder
+            get_hf(args[0], args[1], voice_dir(args[2]))
         elif cmd == "ollama":
             pull_ollama(args[0])
         elif cmd == "url":

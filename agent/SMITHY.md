@@ -199,6 +199,7 @@ If two accounts must run The Smithy at the same time, give one of them its own O
 | `smithy_prompts.py` | What every model call is told (the system prompt, the Joomla rules) |
 | `smithy_write.py` | The write stage: asking for a whole file or for edits, applying them, the guards after an edit |
 | `smithy_buildcheck.py` | The build checks per language (C#, PowerShell, Python) before the tests and README |
+| `smithy_imports_js.py` | A name imported from a local JavaScript file that doesn't export it |
 | `smithy_testguard.py` | The test guards: a test weakened, skipped, copied, emptied or leaky is caught, and test edits refused |
 | `smithy_readmecheck.py` | The README's examples: read (missing imports, `%NAME%`, copyright lines; code repairs them) and run in the Sandbox. Notes only, never the gate |
 | `smithy_notes.py` | Reading the request's numbered changes and the README against them: notes for the report, never the gate |

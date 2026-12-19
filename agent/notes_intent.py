@@ -72,6 +72,8 @@ _FORWARD = re.compile(
     r"remember(?= (?:every(?:one|body)|(?-i:[A-Z])[\w-]*(?:'(?-i:[A-Z])\w*)?)(?:"
     r"(?:'s(?: \w+){0,3}?)? (?:is|are|isn't|has|hasn't|needs|can't|cannot|doesn't|will|won't|likes|loves|hates|prefers|wants|takes|gets|comes|goes|starts|lives|works)\b|"
     r"'s (?:allergic|intolerant|vegetarian|vegan|diabetic|pregnant|not|got|coming|going|picking|bringing|staying|leaving|arriving|moving|visiting|having|getting|taking|collecting)\b))|"
+    # speech-to-text drops the capital and the apostrophe: "Remember devs allergic to nuts." (Dec 13 call, refused)
+    r"remember(?= (?!(?:any(?:one|body)?|some(?:one|body)?|no(?:body)?|who|being)\b)[\w-]+s? (?:allergic|intolerant|vegetarian|vegan|diabetic|pregnant)\b)|"
     r"(?:save|note|log|store|record) (?:this|that)(?=\s*[:;])|"
     r"don'?t (?:let me )?forget|remind me(?= (?:to|that|about|i|i've|i'm|we|my)\b)|"
     # "Remind me Friday to post the parcel." (talk gauntlet 2, Nov 26); the day goes to the end of the note
@@ -165,6 +167,8 @@ def save_request(text: str, before: str = "") -> str | None:
     note = _save_request(text, before)
     if not note:
         return note
+    if _ONLY_STOP.match(note):
+        return None                  # "Put this. Stop.", "Save it. I don't want to hear it.": stop, not a note (Dec 17)
     if _YOURS.match(note):
         return None
     words = plain(text)
@@ -172,6 +176,19 @@ def save_request(text: str, before: str = "") -> str | None:
     if _TAKE_BACK.search(words[at:] if at >= 0 else words):
         return None
     return _DAY_FIRST.sub(r"\2 \1", note)            # "Friday to post the parcel" -> "post the parcel Friday"
+
+
+# a "note" that is only a stop word, or "I don't want to hear it": never kept
+_ONLY_STOP = re.compile(
+    r"^\W*(?:(?:just|please|now|okay|ok|oh|no|othos)\W+)*(?:"
+    r"(?:stop(?: it| that| talking| reading)?|enough|that'?s enough|hush|quiet|be quiet|shut up|never ?mind)"
+    r"(?:\W+(?:please|now|othos|stop))*\W*$|i (?:don'?t|do not) (?:want|need) to hear\b[^.?!]{0,20}$)", _I)
+
+
+def means_stop(text: str) -> bool:
+    """A save wording whose "note" is only a stop: Othos just stops."""
+    note = _save_request(text, "")
+    return bool(note and _ONLY_STOP.match(note))
 
 
 _DAY_FIRST = re.compile(r"^((?:on |this |next |first thing )?(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|tomorrow|tonight|later|"
@@ -238,7 +255,7 @@ def plain_note(text: str) -> str:
     or a turn with nothing in it."""
     t = text.replace("\u2019", "'")
     note = _tidy(t)
-    return "" if t.strip().endswith("?") or _NOT_A_NOTE.match(t) or _NO_CONTENT.match(note) or len(note) < 3 else note
+    return "" if t.strip().endswith("?") or _ONLY_STOP.match(note) or _NOT_A_NOTE.match(t) or _NO_CONTENT.match(note) or len(note) < 3 else note
 
 
 # ---------------------------------------------------------------- is a day or a time in it?
@@ -428,12 +445,24 @@ _BARE = re.compile(r"^\W*(?:(?:no|oh|okay|ok|actually|wait|sorry|um|uh|please)\W
                    r"(?: one)?(?: (?:please|for me|then|now))*\W*$", _I)
 
 
+# "Remove that save." (Dec 17 call: the model answered and claimed nothing was saved): the note saved last
+_REMOVE_SAVE = re.compile(
+    r"(?<![\w'])" + _ASK + r"(?:remove|delete|erase|undo|cancel|scrap|bin|get rid of) "
+    r"(?:that|the|this|my)(?: last)? (?:save|saved (?:one|note|thing))"
+    r"(?=(?:\W+(?:please|for me|now|then|othos))*\W*(?:[.?!]|$))", _I)
+
+
+def _removes_save(t: str) -> bool:
+    return any(_told(s[:m.start()]) and not re.search(r"\b(?:don'?t|do not|never|not|did)\b", s[:m.start()], _I)
+               for s in _sentences(t) for m in _REMOVE_SAVE.finditer(s))
+
+
 def remove_request(text: str, just_saved: bool = False) -> str | None:
     """Which note to remove: '' for the one just saved, the words that name it ("dentist appointment next tuesday"),
     or None when no single note is asked to be removed. just_saved: Othos's last reply saved a note, so a bare
     "Remove that." means it. "Remove all my notes" is removes_all's, not this."""
     t = plain(text)
-    if just_saved and _BARE.match(t):
+    if just_saved and _BARE.match(t) or _removes_save(t):
         return ""
     for s in _sentences(t):
         m = next((x for x in (*_REMOVE.finditer(s), *_OUT_OF.finditer(s)) if _told(s[:x.start()])
@@ -459,7 +488,7 @@ def asks_removal(text: str) -> bool:
     """A remove word Othos is told to do, about notes, in any form (one note, the last one, all of them): never saved
     as a note itself."""
     t = plain(text)
-    return any(_NOTE_WORD.search(m.group(0)[m.start("what") - m.start():]) for s in _sentences(t)
+    return _removes_save(t) or any(_NOTE_WORD.search(m.group(0)[m.start("what") - m.start():]) for s in _sentences(t)
                for m in (*_REMOVE.finditer(s), *_OUT_OF.finditer(s)) if _told(s[:m.start()]))
 
 
@@ -563,7 +592,8 @@ _PUT_BACK = re.compile(
     r"undelete (?P<d>[^.?!]{0,30})|undo (?P<e>that|it|the removal|that removal)|un-?remove (?P<f>[^.?!]{0,30})|"
     r"(?:put|bring) back (?P<g>[^.?!]{0,30}))", _I)
 # "Bring the notes back to the shop.", "Put my note back in the drawer.": a place, not the notes folder
-_TO_PLACE = re.compile(r"^\s+(?:to|into|in|on|onto|at|under|inside)\b(?! (?:my|the|your) notes)", _I)
+# a bare "in" at the end is not a place ("Put all my notes back in." heard Dec 13 was refused for it)
+_TO_PLACE = re.compile(r"^\s+(?:to|into|in|on|onto|at|under|inside)\b(?! (?:my|the|your) notes)(?!\W*$)", _I)
 
 
 def _put_back_whats(text: str):

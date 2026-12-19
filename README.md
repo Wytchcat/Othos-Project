@@ -297,7 +297,7 @@ a separate add-on with its own repository, **published later**; it isn't availab
   point: the National Weather Service, Wikipedia (it also sees your `contact_url`), Stack
   Exchange, GitHub, RSS feeds, and, with your keys, Ravelry, YouTube, Twitch, The Guardian
   and the NYT.
-- **The weekly model check** asks ollama.com, Hugging Face and GitHub about newer models.
+- **The weekly model check** asks Hugging Face and GitHub about newer models.
   It runs only when you say yes, click **Check models…**, or set `"model_check": "auto"`.
   It sends only model family names (and, like any web request, your computer's internet
   address). There's no account and no cookies. Nothing is downloaded unless you click

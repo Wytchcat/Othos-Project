@@ -16,19 +16,18 @@ graphics-card figures (state\\system-specs.json); a model that won't fit gets no
 What it compares:
 - models-tested.json: the models tested with this version of Othos, per job (voice
   conversation, camera, notes search, coding / The Smithy).
-- what's installed: Ollama's list (127.0.0.1) and The Smithy's model in smithy.json; when
-  The Smithy runs on llama-server, the .gguf files in its models folder (dated, and
-  compared with the file on Hugging Face named in models-tested.json's "gguf").
+- what's installed: the .gguf files on this PC (voice Othos's voice-models folder; The Smithy's
+  models folder), dated and compared with the file on Hugging Face named in models-tested.json's
+  "gguf". Ollama is not used or asked (Dec 17: it is off this PC).
 - the llama.cpp build voice Othos and The Smithy run (the build folder's name, b12138).
-- newer releases in the same model families: the Ollama library (ollama.com), GGUF
-  files on Hugging Face (trusted publishers only), and new Ollama / llama.cpp
-  versions (GitHub releases).
+- newer releases in the same model families: GGUF files on Hugging Face (trusted publishers
+  only), and new llama.cpp versions (GitHub releases).
 Local models come first, then the cloud providers turned on in The Smithy's Providers
 window (listed from smithy.json). Each check also re-checks those providers' free
 allowances in the background (`smithy.py free-limits`: their own free account pages, your
 saved keys, no test requests), so the Providers window's order stays right. xAI / Grok is never listed.
 
-Privacy: this is the only part of Othos that contacts ollama.com, huggingface.co and
+Privacy: this is the only part of Othos that contacts huggingface.co and
 api.github.com, so it runs only on a Yes, from "Check models...", or with "auto". The
 requests carry model family names only (and, as with any web request, this computer's
 internet address); no cookies, no account, a generic program name.
@@ -39,7 +38,7 @@ internet address); no cookies, no account, a generic program name.
     python model_check.py --snooze    "Not now": ask again in a week
     python model_check.py --last      the last check's rows, without checking again
     python model_check.py --space ollama|hf   free GB<TAB>folder for a download
-    python model_check.py --pull TAG  download one the last check offered (the Get button)
+    python model_check.py --pull TAG  (old) an Ollama download; the Get buttons now use Hugging Face (hf|...)
 """
 from __future__ import annotations
 
@@ -59,7 +58,6 @@ PERSONAL = HERE / "personal.json"
 ENV = HERE / ".env"
 WEEK = dt.timedelta(days=7)
 UA = {"User-Agent": "Othos-model-check/1.0"}
-OLLAMA_WEB = "https://ollama.com"
 HF = "https://huggingface.co"
 GITHUB = "https://api.github.com"
 NEVER = re.compile(r"(?i)\bx\.?ai\b|grok")          # never listed, anywhere
@@ -172,27 +170,6 @@ def ollama_urls() -> list[str]:
     return out
 
 
-def installed() -> dict[str, str]:
-    """{"llama3.2:3b": "a80c4f17acd5...", ...}: Ollama's models (name -> digest)."""
-    out = {}
-    for u in ollama_urls():
-        for m in _local_get(u + "/api/tags").get("models", []):
-            n = m.get("name", "")
-            if n:
-                out[n] = m.get("digest", "")
-                if n.endswith(":latest"):
-                    out.setdefault(n[:-7], m.get("digest", ""))
-    return out
-
-
-def ollama_version() -> str:
-    for u in ollama_urls():
-        v = _local_get(u + "/api/version").get("version", "")
-        if v:
-            return v
-    return ""
-
-
 def pc() -> tuple[dict | None, str]:
     """(specs, note): the PC check's figures, read now (not saved) if it hasn't run yet."""
     try:
@@ -258,33 +235,6 @@ def _get(url: str, params: dict | None = None, as_json: bool = False):
 def _gb(num: str, unit: str) -> float:
     v = float(num)
     return round(v / 1024 if unit.upper() == "MB" else v * 1024 if unit.upper() == "TB" else v, 1)
-
-
-def library_search(word: str) -> list[dict]:
-    """Ollama library models found for a word: [{"name", "updated", "sizes"}]."""
-    page = _get(f"{OLLAMA_WEB}/search", {"q": word})
-    out = []
-    for block in page.split('<a href="/library/')[1:]:
-        name = block.split('"', 1)[0]
-        if not NAME_RX.match(name) or any(o["name"] == name for o in out):
-            continue
-        upd = re.search(r'title="Updated ([A-Z][a-z]+ \d{1,2}, \d{4})"', block[:4000])
-        out.append({"name": name, "updated": upd.group(1) if upd else "",
-                    "sizes": re.findall(r'>(\d+(?:\.\d+)?[bm](?:-a\d+(?:\.\d+)?b)?)</span>', block[:6000], re.I)})
-    return out
-
-
-def library_tags(name: str) -> dict[str, dict]:
-    """{"qwen3-coder:30b": {"digest": "06c1097efce0", "gb": 19.0}, ...} from the tags page."""
-    page = _get(f"{OLLAMA_WEB}/library/{name}/tags")
-    out = {}
-    for m in re.finditer(r'<a href="/library/(' + re.escape(name) + r':[A-Za-z0-9_.\-]+)" class="md:hidden(.{0,1500}?)</a>',
-                         page, re.S):
-        tag, body = m.group(1), m.group(2)
-        dg = re.search(r'font-mono[^>]*>\s*([0-9a-f]{12})', body)
-        sz = re.search(r'(\d+(?:\.\d+)?)\s*(MB|GB|TB)', body)
-        out[tag] = {"digest": dg.group(1) if dg else "", "gb": _gb(*sz.groups()) if sz else 0.0}
-    return out
 
 
 def _date(text: str) -> dt.date | None:
@@ -421,6 +371,20 @@ def llama_builds(smithy: dict) -> dict[str, str]:
     return out
 
 
+def _hf_action(key: str, repo: str, fname: str, gb: float, tag: str) -> str:
+    """The Get button's action: voice models go to voice Othos's own folder (hfv), the rest to The Smithy's (hf)."""
+    return f"hfv|{repo}|{fname}|{gb:g}|{tag}" if key == "voice" else f"hf|{repo}|{fname}|{gb:g}"
+
+
+def _own_voice_gguf(tag: str):
+    """Voice Othos's own copy of a model (Documents\\llama.cpp\\voice-models\\<model>), or None."""
+    try:
+        import llm_server
+        return llm_server.own_gguf(tag)
+    except Exception:
+        return None
+
+
 def smithy_pinned(smithy: dict) -> bool:
     """True when smithy.json names a llama-server.exe path (a new build needs that setting changed)."""
     s = str((smithy.get("llama_server") or {}).get("exe", "") or "").strip()
@@ -433,53 +397,38 @@ def check() -> list[dict]:
     the last check")."""
     tested = json.loads(LIST.read_text(encoding="utf-8"))
     since = dt.date.fromisoformat(tested.get("tested_on", "2026-01-01"))
-    have = installed()
     smithy = _smithy()
     code_model = (smithy.get("models") or {}).get("code", "")
     ggufs = smithy_ggufs(smithy)
     specs, pc_note = pc()
     rows: list[dict] = []
     errors: list[str] = []
-    tags_cache: dict[str, dict] = {}
-    search_cache: dict[str, list] = {}
 
     def add(fit_, area, text, kind, key="", action=""):
-        """action: what the window's button does: pull|TAG|GB, hf|REPO|FILE|GB or open|URL.
+        """action: what the window's button does: hf|REPO|FILE|GB or open|URL.
         No button for a model this PC can't run (the user's choice)."""
         if not NEVER.search(text):
             rows.append({"fit": fit_, "area": area, "text": text, "kind": kind, "key": key,
                          "action": "" if fit_ == "won't fit" else action})
 
-    def tags(name):
-        if name not in tags_cache:
-            try:
-                tags_cache[name] = library_tags(name)
-            except Offline as e:
-                errors.append(str(e)); tags_cache[name] = {}
-        return tags_cache[name]
-
-    if not have:
-        add("info", "Ollama", "Ollama isn't answering on this PC, so installed models can't be compared. "
-            "Open Othos (it starts Ollama) and check again.", "note")
     if pc_note:
         add("info", "This PC", pc_note[0].upper() + pc_note[1:] + ".", "note")
 
     for key, job in (tested.get("jobs") or {}).items():
         area = job.get("title", key)
         space, where = room(specs, job.get("runs_on", "gpu"))
-        known = {m["tag"].split(":")[0] for m in job.get("models", [])}
         in_use = code_model if key == "coding" else _env({"voice": "OLLAMA_MODEL", "camera": "VISION_MODEL",
                                                           "notes": "EMBED_MODEL"}.get(key, ""), "")
         # 1. the tested models: installed and current, an update out, or not installed
         for m in job.get("models", []):
             tag = m["tag"]
-            base = tag.split(":")[0]
+            who = "The Smithy" if key == "coding" else "voice Othos"
             need = float(m.get("memory_gb") or 0)
             f = cpu_fit(need, space, specs, job, where)
             using = " (in use)" if _same(in_use, tag) else ""
             label = "Tested with your version" if m.get("tested", True) else "Planned (not tested here yet)"
-            repo = (m.get("gguf") or {}).get("repo", "") if key == "coding" else ""
-            gguf = ggufs.get(_norm(tag)) if key == "coding" else None
+            repo = (m.get("gguf") or {}).get("repo", "")
+            gguf = ggufs.get(_norm(tag)) if key == "coding" else _own_voice_gguf(tag) if key == "voice" else None
             if gguf:      # The Smithy on llama-server: its own .gguf file, compared with the file on Hugging Face
                 yours = dt.date.fromtimestamp(gguf.stat().st_mtime).isoformat()
                 gb, fname, changed = hf_q4_info(repo) if repo else (0.0, "", "")
@@ -490,74 +439,21 @@ def check() -> list[dict]:
                         + ("Update replaces yours once it's downloaded and checked (if The Smithy is using it, at "
                            "its next start); your old copy is kept until the new one loads." if same else
                            "Get puts it next to yours; then pick it in The Smithy's Coding model switcher."),
-                        "update", f"{repo}@{changed}", f"hf|{repo}|{fname}|{gb:g}")
+                        "update", f"{repo}@{changed}", _hf_action(key, repo, fname, gb, tag))
                 else:
-                    add(f, area, f"{tag}{using}: installed for The Smithy as {gguf.name} (from {yours})"
+                    add(f, area, f"{tag}{using}: installed for {who} as {gguf.name} (from {yours})"
                         + (", up to date" if fname and changed else "") + f". {label}.", "tested")
                 continue
-            if key == "coding" and repo and smithy.get("backend") == "llama-server" and not have.get(tag):
+            if repo and key in ("coding", "voice"):
                 gb, fname, _ = hf_q4_info(repo)
-                if fname:      # not installed: The Smithy needs the .gguf file, not Ollama's copy
-                    add(f, area, f"{tag}: not installed for The Smithy. {label}; needs about {need:g} GB {where}, "
-                        f"a {gb:g} GB GGUF file from Hugging Face ({repo})." + slow(need, job, where), "tested", "",
-                        f"hf|{repo}|{fname}|{gb:g}")
+                if fname:      # not installed: the .gguf file from Hugging Face (no Ollama copy)
+                    add(f, area, f"{tag}{using}: not installed for {who}. {label}; needs about {need:g} GB {where}, "
+                        f"a {gb:g} GB GGUF file from Hugging Face ({repo})." + slow(need, job, where)
+                        + (f" {m['note'][0].upper() + m['note'][1:]}." if m.get("note") else ""), "tested", "",
+                        _hf_action(key, repo, fname, gb, tag))
                     continue
-            mine = have.get(tag, "")
-            lib = tags(base).get(tag if ":" in tag else tag + ":latest", {})
-            if mine and lib.get("digest") and not mine.startswith(lib["digest"]):
-                gb = lib.get("gb") or m.get("download_gb")
-                add(f, area, f"{tag}{using}: an update is out in the Ollama library (about {gb:g} GB).",
-                    "update", tag + "@" + lib["digest"], f"pull|{tag}|{gb:g}")
-            elif mine:
-                add(f, area, f"{tag}{using}: installed, up to date. {label}.", "tested")
-            else:
-                add(f, area, f"{tag}: not installed. {label}; needs about {need:g} GB {where}, "
-                    f"a {m.get('download_gb'):g} GB download." + slow(need, job, where)
-                    + (f" {m['note'][0].upper() + m['note'][1:]}." if m.get("note") else ""), "tested", "",
-                    f"pull|{tag}|{m.get('download_gb'):g}")
-        # 2. newer releases in the same families (Ollama library), not tested yet
-        fams = [re.compile(p) for p in job.get("families", [])]
-        skip = [re.compile(p) for p in job.get("skip", [])]
-        words = {re.match(r"\^?([a-z]+)", p).group(1) for p in job.get("families", []) if re.match(r"\^?([a-z]+)", p)}
-        found = []
-        for w in sorted(words):
-            if w not in search_cache:
-                try:
-                    search_cache[w] = library_search(w)
-                except Offline as e:
-                    errors.append(str(e)); search_cache[w] = []
-            for e in search_cache[w]:
-                n = e["name"]
-                if (n in known or any(x["name"] == n for x in found) or NEVER.search(n)
-                        or not any(r.search(n) for r in fams) or any(s.search(n) for s in skip)):
-                    continue
-                upd = _date(e["updated"])
-                if upd and upd < since - dt.timedelta(days=365):
-                    continue     # an older family member, not a newer release
-                found.append({**e, "date": upd or since})
-        found.sort(key=lambda e: e["date"], reverse=True)
-        for e in found[:MAX_NEW_PER_JOB]:
-            all_tags = tags(e["name"])
-            # plain sizes only (27b, 35b-a3b); not cloud, Mac-only (mlx) or other number formats
-            sized = [(t, v) for t, v in all_tags.items() if v.get("gb") and SIZE_TAG.match(t.split(":", 1)[1])]
-            if not sized and all_tags.get(e["name"] + ":latest", {}).get("gb"):
-                sized = [(e["name"] + ":latest", all_tags[e["name"] + ":latest"])]
-            sized.sort(key=lambda tv: tv[1]["gb"])
-            if not sized:
-                continue
-            quick = float(job.get("cpu_quick_gb") or 0) if where == "on the CPU" else 0
-            ok = [tv for tv in sized if _need(tv[1]["gb"]) <= (min(space, quick) if quick else space)]
-            tag, v = (ok[-1] if ok else sized[0])
-            need = _need(v["gb"])
-            newer = e["date"] > since
-            mine = " Installed." if tag in have else ""
-            others = ", ".join(t.split(":")[1] for t, _ in sized if t != tag)
-            add(cpu_fit(need, space, specs, job, where), area,
-                ("New since your version's list" if newer else "Same family") + f", not tested yet: {tag}"
-                + (f" (updated {e['updated']})" if e["updated"] else "")
-                + f", a {v['gb']:g} GB download, needs about {need:g} GB {where}." + slow(need, job, where) + mine
-                + (f" Other sizes: {others}." if others else ""), "new" if newer else "family", tag,
-                "" if tag in have else f"pull|{tag}|{v['gb']:g}")
+            add(f, area, f"{tag}{using}: {label}; needs about {need:g} GB {where}."
+                + (f" Hugging Face: {repo}." if repo else "") + " Nothing to compare or download from here.", "tested")
         # 3. GGUF files on Hugging Face (for llama-server), made since the tested list's date
         for h in job.get("hf", []):
             try:
@@ -569,19 +465,12 @@ def check() -> list[dict]:
                         + (f", Q4_K_M {gb:g} GB, needs about {need:g} GB {where}" if gb else "")
                         + ". Not tested with your version yet. Downloaded the way The Smithy's Get models does "
                         "(its settings decide where it goes).", "new", r["id"],
-                        f"hf|{r['id']}|{fname}|{gb:g}" if fname else "")
+                        _hf_action(key, r["id"], fname, gb, r["id"].split("/")[1]) if fname else "")
             except Offline as e:
                 errors.append(str(e))
 
     # 4. the programs that run the models (GitHub releases)
     try:
-        latest, mine = github_latest("ollama/ollama"), ollama_version()
-        if latest and mine and _ver(latest) > _ver(mine):
-            add("info", "Ollama", f"Ollama {latest.lstrip('v')} is out (this PC has {mine}). "
-                "Its download page opens in a private window; run the installer from there.",
-                "update", "ollama@" + latest, "open|https://ollama.com/download/windows")
-        elif latest and mine:
-            add("info", "Ollama", f"Ollama {mine} is the newest.", "program")
         builds = llama_builds(smithy)
         if builds:
             lc = github_latest("ggml-org/llama.cpp")
@@ -697,6 +586,11 @@ def ollama_store() -> Path:
 def space(kind: str) -> tuple[float, str]:
     """(free GB, folder) where a download of this kind goes."""
     import shutil
+    if kind == "voice":
+        import model_fetch
+        folder = model_fetch.voice_dir("x").parent
+        probe = folder if folder.exists() else folder.parent if folder.parent.exists() else Path.home()
+        return round(shutil.disk_usage(probe).free / 1e9, 1), str(folder)
     if kind == "hf":
         import model_fetch
         model_fetch.CONFIG = SMITHY

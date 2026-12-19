@@ -1616,6 +1616,7 @@ def run_build(ctx, p: dict):
             continue
         target.write_text(body, encoding="utf-8")
         written[rel] = body
+        edit_notes.extend(filter(None, [smithy_write.fence_note(rel, text, body)]))
         nl = len(body.splitlines())
         steps.info("%s written: %d line%s.", rel, nl, "" if nl == 1 else "s")
 

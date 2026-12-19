@@ -202,6 +202,31 @@ def parse_edits(text: str) -> list[tuple[str, str]]:
     return [(m.group(1), m.group(2)) for m in _EDIT.finditer(text.replace("\r\n", "\n"))]
 
 
+_STRAY_OPEN = re.compile(r"\A\s*```[\w#+.-]*[ \t]*\n")
+_STRAY_CLOSE = re.compile(r"\n[ \t]*```[ \t]*\s*\Z")
+
+
+def stray_fence(rel: str, body: str) -> str:
+    """A code file without a chat fence line left at its very start or end (task 130: the reply was cut off, so
+    "```javascript" stayed as line 1; nothing loaded, and the errors pointed far from it). Markdown is left alone, and
+    so is a ``` anywhere else: inside a string or a template literal it's the code's own."""
+    if rel.lower().endswith(".md"):
+        return body
+    out = _STRAY_OPEN.sub("", body, count=1)
+    end = _STRAY_CLOSE.search(out)
+    if end and out[:end.start()].count("`") % 2 == 0:          # not the close of a template literal
+        out = out[:end.start()] + "\n"
+    return out
+
+
+def fence_note(rel: str, reply: str, body: str) -> str:
+    """What the result says when a reply's unclosed fence line was taken out of the file it became."""
+    if rel.lower().endswith(".md") or reply.count("```") % 2 == 0 or body.count("```") >= reply.count("```"):
+        return ""
+    steps.info("%s: a stray ``` formatting line was taken out.", rel)
+    return f"`{rel}`: a stray ``` formatting line was taken out"
+
+
 def _unfence(part: str) -> str:
     """A ``` fence line wrapped around an edit's FIND or REPLACE, taken off (task 40)."""
     lines = part.split("\n")
@@ -731,6 +756,9 @@ def _edit_file_once(ctx, job_id: int, msgs: list[dict], rel: str, old: str,
             _record_edits(job_id, rel, 2, more, problems)
             done += done2
     note = f"`{rel}`: changed by {done} edit{'s' if done != 1 else ''}; every other line kept as it was"
+    if stray_fence(rel, old) == old and (clean := stray_fence(rel, body)) != body:      # an edit brought one in
+        body, note = clean, note + "; a stray ``` formatting line was taken out"
+        steps.info("%s: a stray ``` formatting line was taken out.", rel)
     if problems:
         note += ". **Not applied (couldn't be found exactly once):** " + "; ".join(problems)
     log.info("build %d: %s, %d edits applied, %d not", job_id, rel, done, len(problems))

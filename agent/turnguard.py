@@ -37,6 +37,7 @@ STOPS = {
     "follow_up": {"self_harm", "private"},         # a follow-up search on one news story
     "search_earlier": {"self_harm", "this_computer", "private"},   # an earlier question searched after "look it up"
     "search_from_recent": {"this_computer", "private"},            # the web tool offered while recent turns were private
+    "ai_browser": {"self_harm", "private", "guest"},   # opening a page in the AI-only Opera (owner only)
     "search_context": {"private"},                 # earlier turns used to fill in a search's topic
 }
 DEFAULT_STOPS = frozenset({"self_harm"})

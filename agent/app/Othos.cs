@@ -98,10 +98,10 @@ static class OthosApp
         if (wait) p.WaitForExit(waitMs);
     }
 
-    // A web page in a private window (the model check's Open page button): https on ollama.com only.
+    // A web page in a private window (the model check's Open page button): https on ollama.com or the llama.cpp releases page only.
     public static void OpenUrl(string url)
     {
-        if (!Regex.IsMatch(url, "^https://ollama\\.com/[A-Za-z0-9/_.-]*$")) return;
+        if (!Regex.IsMatch(url, "^https://(ollama\\.com/[A-Za-z0-9/_.-]*|github\\.com/ggml-org/llama\\.cpp/releases(/latest)?)$")) return;
         var psi = new ProcessStartInfo("powershell.exe",
             "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \". '" +
             Path.Combine(AgentDir, "open-private.ps1") + "'; Open-Private '" + url + "'\"");
@@ -154,8 +154,24 @@ class MainForm : Form
 
     readonly Label title = new Label();
     readonly Label[] rows = new Label[4];
-    readonly string[] names = { "LiveKit server", OthosApp.Name + " agent", "Call page", "Ollama (models)" };
-    readonly int[] ports = { 7880, 8081, 3000, 11434 };
+    // The model row: the conversation's llama-server when voice-llm.json says so (Dec 18, Ollama removal), else Ollama.
+    static readonly int[] VoiceInfo = ReadVoiceEngine();   // { 1 if llama-server, its port }
+    static int[] ReadVoiceEngine()
+    {
+        int llama = 0, port = 11440;
+        try
+        {
+            string t = File.ReadAllText(Path.Combine(OthosApp.AgentDir, "voice-llm.json"));
+            var b = Regex.Match(t, "\"backend\"\\s*:\\s*\"([^\"]*)\"");
+            var p = Regex.Match(t, "\"port\"\\s*:\\s*(\\d+)");
+            if (p.Success) port = int.Parse(p.Groups[1].Value);
+            if (b.Success && b.Groups[1].Value.ToLower() == "llama-server") llama = 1;
+        }
+        catch { }
+        return new int[] { llama, port };
+    }
+    readonly string[] names = { "LiveKit server", OthosApp.Name + " agent", "Call page", VoiceInfo[0] == 1 ? "Conversation model (llama.cpp)" : "Ollama (models)" };
+    readonly int[] ports = { 7880, 8081, 3000, VoiceInfo[0] == 1 ? VoiceInfo[1] : 11434 };
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly Label gamingRow = new Label();
     readonly Label speedRow = new Label();
@@ -564,7 +580,7 @@ class MainForm : Form
         f.Show();   // not owned: the Othos window minimizes to the taskbar
     }
 
-    // ---- the weekly model check (model_check.py). It contacts ollama.com, Hugging Face and
+    // ---- the weekly model check (model_check.py). It contacts Hugging Face and
     // GitHub (model names only), so it runs only on a Yes, from "Check models...", or with
     // "model_check": "auto" in personal.json. It never downloads or changes anything.
     void ModelCheckIfDue()
@@ -593,7 +609,7 @@ class MainForm : Form
         bool yes = AskYesNo(min ? null : this, "M O D E L S",
             "Check for updated models?\n\n" +
             "This looks for new or updated models for " + OthosApp.Name + " and The Smithy, and whether this PC can run them. " +
-            "It asks ollama.com, Hugging Face and GitHub, sending only model names. It also re-checks the free limits of the " +
+            "It asks Hugging Face and GitHub, sending only model names. It also re-checks the free limits of the " +
             "model providers you turned on in The Smithy (their own account pages, with your saved keys). Nothing is downloaded.",
             "Yes, check", "Not now", "models");
         if (yes) ShowModels();
@@ -645,7 +661,7 @@ class MainForm : Form
         sub.ForeColor = Dim;
         sub.SetBounds(22, 46, 720, 40);
         sub.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        sub.Text = "Checking ollama.com, Hugging Face and GitHub for newer models (about 20 seconds). " +
+        sub.Text = "Checking Hugging Face and GitHub for newer models (about 20 seconds). " +
                    "Only model names are sent. Nothing is downloaded.";
         f.Controls.Add(sub);
 
@@ -684,12 +700,12 @@ class MainForm : Form
         Action<Button, string[]> startDownload = (btn, a) =>
         {
             string name = a[0] == "pull" ? a[1] : a[1] + " (" + a[2] + ")";
-            string gb = a[a.Length - 1];
+            string gb = a[0] == "hfv" ? a[3] : a[a.Length - 1];
             btn.Enabled = false;
             sub.Text = "Looking at the free space for " + name + "...";
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string sp = RunPy("model_check.py", "--space " + (a[0] == "pull" ? "ollama" : "hf"));
+                string sp = RunPy("model_check.py", "--space " + (a[0] == "pull" ? "ollama" : a[0] == "hfv" ? "voice" : "hf"));
                 try
                 {
                     f.BeginInvoke((Action)(() =>
@@ -715,7 +731,9 @@ class MainForm : Form
                         if (!yes) { sub.Text = checkedText; btn.Enabled = true; return; }
 
                         string script = a[0] == "pull" ? "model_check.py" : "model_fetch.py";
-                        string args = a[0] == "pull" ? "--pull " + a[1] : "--config smithy.json hf " + a[1] + " \"" + a[2] + "\"";
+                        string args = a[0] == "pull" ? "--pull " + a[1]
+                            : a[0] == "hfv" ? "--config smithy.json hf-voice " + a[1] + " \"" + a[2] + "\" \"" + a[4] + "\""
+                            : "--config smithy.json hf " + a[1] + " \"" + a[2] + "\"";
                         var psi = new ProcessStartInfo(Path.Combine(OthosApp.AgentDir, ".venv", "Scripts", "python.exe"),
                             "\"" + Path.Combine(OthosApp.AgentDir, script) + "\" " + args);
                         psi.WorkingDirectory = OthosApp.AgentDir;
@@ -895,11 +913,11 @@ class MainForm : Form
                         items.Add(row);
 
                         var act = action.Split('|');
-                        if ((act[0] == "pull" && act.Length == 3) || (act[0] == "hf" && act.Length == 4) || (act[0] == "open" && act.Length == 2))
+                        if ((act[0] == "pull" && act.Length == 3) || (act[0] == "hf" && act.Length == 4) || (act[0] == "hfv" && act.Length == 5) || (act[0] == "open" && act.Length == 2))
                         {
                             var b = new Button();
                             bool upd = (act[0] == "pull" && text.Contains("an update is out"))
-                                       || (act[0] == "hf" && text.Contains("an updated GGUF file is out"));
+                                       || ((act[0] == "hf" || act[0] == "hfv") && text.Contains("an updated GGUF file is out"));
                             b.Text = act[0] == "open" ? "Open page" : upd ? "Update" : "Get";
                             b.Tag = upd ? "update" : "get";
                             b.Size = new Size(96, 28);

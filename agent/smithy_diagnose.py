@@ -182,6 +182,18 @@ NO_GAIN_LIMIT = 25      # kept fixes, over the whole task, with no better check 
 STALL_ROUNDS = 4         # Sandbox runs in a row that don't beat the best one (stall_rounds in smithy.json)
 
 
+def rank_of(unloaded: int, failing: int, passed: int) -> tuple[int, bool, int, int]:
+    """A Sandbox run's place; lower is better: test files that couldn't load, then anything failing at all, then the
+    MORE checks passing, then the fewer failing. A run that stops early has few failures and few passes, so failures
+    alone rank it too high (task 125). Where nothing names its passes, `passed` is 0 and the failures decide."""
+    return int(unloaded), failing > 0, -int(passed), int(failing)
+
+
+def run_score(e: dict) -> tuple[int, bool, int, int]:
+    """`rank_of` for a Sandbox run's history line. Lines from before these were kept count their failing names."""
+    return rank_of(e.get("unloaded") or 0, int(e.get("checks", len(e.get("failing") or []))), e.get("passed") or 0)
+
+
 def rounds_without_gain(events: list[dict]) -> int:
     """How many Sandbox runs in a row haven't beaten the best one, over every run of the task since the last
     "continue --force" (a "forced" line), so runs that spend tokens on the same tests are seen (task 68)."""
@@ -189,7 +201,7 @@ def rounds_without_gain(events: list[dict]) -> int:
     best, since = None, 0
     for e in events[start:]:
         if e.get("kind") == "sandbox" and e.get("status") in ("passed", "failed"):
-            n = len(e.get("failing") or [])
+            n = run_score(e)
             if best is None or n < best:
                 best, since = n, 0
             else:
@@ -205,7 +217,7 @@ def kept_without_gain(events: list[dict]) -> int:
     for e in events:
         kind = e.get("kind")
         if kind == "sandbox" and e.get("status") in ("passed", "failed"):
-            n = len(e.get("failing") or [])
+            n = run_score(e)
             if best_tests is None or n < best_tests:
                 best_tests, since = n, 0
         elif kind == "check":

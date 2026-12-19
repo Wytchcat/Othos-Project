@@ -40,3 +40,7 @@ profile.md
 
 # the local reference library (pages from the web and the person's own files; never committed, never in the public copy)
 library/
+# worktrees are temporary checkouts (docs/canonical-paths.md)
+.claude/worktrees/
+# the real settings file stays in the run folder, never committed (worker.example.json is the starter)
+/worker.json

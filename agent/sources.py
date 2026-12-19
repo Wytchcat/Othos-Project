@@ -577,6 +577,115 @@ async def joomla_release() -> dict | None:
     return None
 
 
+# ---------------------------------------------------------------- Washington State Ferries: today's sailings
+# The official page lists a route's departures for today in plain HTML, with no access code. Terminal numbers are the
+# page's own. Only the two terminal numbers leave the laptop.
+_TERMINALS = {
+    "Anacortes": (1, r"anacortes"), "Bainbridge Island": (3, r"bainbridge(?: island)?"), "Bremerton": (4, r"bremerton"),
+    "Clinton": (5, r"clinton"), "Edmonds": (8, r"edmonds"), "Fauntleroy": (9, r"fauntleroy"),
+    "Friday Harbor": (10, r"friday harbou?r"), "Coupeville": (11, r"coupeville"), "Kingston": (12, r"kingston"),
+    "Lopez Island": (13, r"lopez(?: island)?"), "Mukilteo": (14, r"mukilteo"), "Orcas Island": (15, r"orcas(?: island)?"),
+    "Point Defiance": (16, r"(?:point|pt\.?) defiance"), "Port Townsend": (17, r"port townsend"),
+    "Seattle": (7, r"seattle"), "Shaw Island": (18, r"shaw island"), "Southworth": (20, r"southworth"),
+    "Tahlequah": (21, r"tahlequah"), "Vashon Island": (22, r"vashon(?: island)?")}
+_SAN_JUANS = {"Anacortes", "Friday Harbor", "Lopez Island", "Orcas Island", "Shaw Island"}
+_ROUTES = {frozenset(p) for p in (
+    ("Seattle", "Bainbridge Island"), ("Seattle", "Bremerton"), ("Edmonds", "Kingston"), ("Mukilteo", "Clinton"),
+    ("Fauntleroy", "Vashon Island"), ("Fauntleroy", "Southworth"), ("Southworth", "Vashon Island"),
+    ("Point Defiance", "Tahlequah"), ("Port Townsend", "Coupeville"))}
+_FERRY_WORD = re.compile(r"\b(?:ferry|ferries|sailings?|boats?)\b", re.I)
+_FERRY_TIME = re.compile(r"\b(?:what time|when|schedules?|timetables?|sailings|next|times|departures?|first|last)\b", re.I)
+# other days, money, history and the user's own things are not today's sailings: searched or answered as before
+_NOT_TODAY = re.compile(
+    r"\b(?:tomorrow|yesterday|(?:mon|tues|wednes|thurs|fri|satur|sun)day|weekend|next (?:week|month|year)|january|february|"
+    r"march|april|june|july|august|september|october|november|december|fares?|costs?|prices?|how much|how long|"
+    r"did|started?|began|history|built|sank|news|accident|cancel\w*|delay\w*|my|our|remember|remind|note|save)\b", re.I)
+
+
+def ferry_ask(text: str) -> tuple[str, str, str] | None:
+    """(from, to, "next" | "first" | "last") when the words ask today's sailing times between two terminals."""
+    t = (text or "").replace("\u2019", "'")
+    if not (_FERRY_WORD.search(t) and _FERRY_TIME.search(t)) or _NOT_TODAY.search(t):
+        return None
+    found = sorted((m.start(), name) for name, (_, rx) in _TERMINALS.items() for m in re.finditer(r"\b" + rx + r"\b", t, re.I))
+    names = list(dict.fromkeys(n for _, n in found))
+    if len(names) != 2:
+        return None
+    a, b = names
+    if re.search(r"\bfrom (?:the )?" + _TERMINALS[b][1] + r"\b|\bto (?:the )?" + _TERMINALS[a][1] + r"\b", t, re.I):
+        a, b = b, a
+    if frozenset((a, b)) not in _ROUTES and not {a, b} <= _SAN_JUANS:
+        return None
+    which = re.search(r"\b(first|last)\b(?! (?:time|week))", t, re.I)
+    return a, b, which.group(1).lower() if which else "next"
+
+
+def parse_sailings(page: str, dep: str) -> list[int] | None:
+    """Today's departures as minutes after midnight (past 1440: after midnight tonight), or None when the page isn't
+    the one expected: then nothing is said about times."""
+    leaving = re.search(r'lblLeaveTerm"[^>]*>\s*<b>Leaving ([^<]+)</b>', page)
+    table = re.search(r'<table class="schedgrid"[^>]*gvSchedule"[\s\S]*?</table>', page)
+    if not leaving or not table or leaving.group(1).strip().split()[0] != dep.split()[0]:
+        return None
+    out, half, day = [], "", 0
+    for m in re.finditer(r'schedgridsubheading"[^>]*><strong>(AM|PM)</strong>\s*(\[[\d/]+\])?|'
+                         r'schedgriddataleft"[^>]*>\s*([^<]*?)\s*</td>', table.group(0)):
+        if m.group(1):
+            half, day = m.group(1), 1440 if m.group(2) else day
+            continue
+        cell = m.group(3).replace("&nbsp;", " ").strip()
+        clock = re.fullmatch(r"(\d{1,2}):(\d\d)", cell)
+        if clock and half:
+            minutes = (int(clock.group(1)) % 12 + (12 if half == "PM" else 0)) * 60 + int(clock.group(2))
+        elif cell.lower() in ("noon", "midnight"):
+            minutes = 720 if cell.lower() == "noon" else 0
+        else:
+            return None
+        if out and day + minutes < out[-1]:
+            day += 1440
+        out.append(day + minutes)
+    return out or None
+
+
+def _pacific_minutes(now: datetime | None = None) -> int:
+    """Minutes after midnight in Washington (no time zone database on Windows: the US daylight rule)."""
+    utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+    def sunday(month: int, nth: int, hour: int) -> datetime:
+        first = datetime(utc.year, month, 1, hour, tzinfo=timezone.utc)
+        return first + timedelta(days=(6 - first.weekday()) % 7 + 7 * (nth - 1))
+    local = utc - timedelta(hours=7 if sunday(3, 2, 10) <= utc < sunday(11, 1, 9) else 8)
+    return local.hour * 60 + local.minute
+
+
+def _clock(minutes: int) -> str:
+    h, m = divmod(minutes % 1440, 60)
+    return f"{h % 12 or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+
+
+def say_sailings(dep: str, to: str, which: str, times: list[int] | None, now: int) -> str:
+    site = "the Washington State Ferries website"
+    if times is None:
+        return f"I couldn't read today's sailing times from {site}, so I won't guess."
+    route = f"from {dep} to {to}"
+    if which == "first":
+        return f"The first ferry {route} today is at {_clock(times[0])}, from {site}."
+    if which == "last":
+        return f"The last ferry {route} on today's schedule is at {_clock(times[-1])}, from {site}."
+    ahead = [_clock(t) for t in times if t >= now][:3]
+    if not ahead:
+        return f"There are no more sailings {route} on today's schedule, according to {site}."
+    if len(ahead) == 1:
+        return f"The next ferry {route} is at {ahead[0]}, and it's the last on today's schedule, from {site}."
+    return f"The next ferries {route} are at {', '.join(ahead[:-1])} and {ahead[-1]}, from {site}."
+
+
+async def ferry_answer(dep: str, to: str, which: str) -> str:
+    r = await _get("https://wsdot.com/ferries/schedule/scheduledetail.aspx",
+                   params={"departingterm": _TERMINALS[dep][0], "arrivingterm": _TERMINALS[to][0]})
+    return say_sailings(dep, to, which, parse_sailings(r.text, dep) if r is not None else None, _pacific_minutes())
+
+
 JOOMLA_SECURITY_FEED = "https://developer.joomla.org/security-centre.feed?type=rss"
 
 

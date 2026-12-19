@@ -53,7 +53,8 @@ from smithy_testguard import (REQUEST_TESTS, _assert_count, _breaks, _flag_check
                               part_word_checks, restore_tests, runs_own_file, skipping_tests, skips_as_failures,
                               test_rules_refused, test_text_faults, weakened_tests)
 from smithy_write import (EXTRA_FIX_ROUNDS, _BRACES, _F841, _NO_UNUSED, _edit_messages, _file_messages,
-                          apply_edits, lost_use, misspelt_since, new_unused, paths_off_base, stable_start)
+                          apply_edits, fence_note, lost_use, misspelt_since, new_unused, paths_off_base, stable_start,
+                          stray_fence)
 from worker_cloud import (BudgetOut, TooLongForLocal)
 from worker_queue import SMITHY
 from worker_shared import (RULES, redact)
@@ -287,6 +288,8 @@ def _refusal(body: str) -> bool:
 
 def _strip_outer_fence(text: str, markdown: bool) -> str:
     t = text.strip()
+    if not markdown and t.count("```") == 1:       # cut off, so never closed: the fence line and any words before it
+        t = re.sub(r"\A(?:[^\n`]*\n){0,3}```[\w#+.-]+[ \t]*\n", "", t)
     m = re.match(r"^```[^\n]*\n([\s\S]*)\n```\s*$", t)          # the whole answer is one block
     if m:
         return m.group(1) + "\n"
@@ -296,7 +299,7 @@ def _strip_outer_fence(text: str, markdown: bool) -> str:
             last = t.rfind("\n```")
             if last > first.end():
                 return t[first.end():last] + "\n"
-    return t + "\n"
+    return t + "\n" if markdown else stray_fence("code", t + "\n")
 
 
 def _imported_by(folder: Path, test: str, rels: list[str]) -> list[str]:
@@ -389,15 +392,126 @@ def js_fix_files(folder: Path, test: str, code: list[str], shut: set[str], gener
     return named or own
 
 
-def js_fix_ask(test: str, out: str, full: str, rel: str, generators: set[str], wanted: str = "") -> str:
+def _failing_js_code(test_path: Path, out: str, limit: int = 24000) -> str:
+    """The code behind a JavaScript test's FAIL lines (task 126: a fix saw each check's name, never what it measures).
+    The whole file when it fits; else its first lines and the lines up to each failed check's name."""
+    try:
+        src = test_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    if len(src) <= limit:
+        return src
+    lines = src.splitlines()
+    names = [re.sub(r"\s+got:.*", "", x[4:]).strip() for x in re.findall(r"(?m)^FAIL\b.*", out or "")]
+    keep = set(range(min(25, len(lines))))
+    for i, line in enumerate(lines):
+        for found in re.findall(r"`([^`]*)`|'([^'\n]*)'|\"([^\"\n]*)\"", line):
+            parts = re.split(r"\$\{[^}]*\}", "".join(found))
+            if sum(map(len, parts)) >= 8 and any(re.fullmatch(".*?".join(map(re.escape, parts)), n) for n in names):
+                keep.update(range(max(0, i - 30), min(len(lines), i + 4)))
+    text, last = [], -1
+    for i in sorted(keep):
+        text += (["// ..."] if i > last + 1 else []) + [lines[i]]
+        last = i
+    return "\n".join(text)[:limit]
+
+
+def js_fix_ask(test: str, out: str, full: str, rel: str, generators: set[str], wanted: str = "", code: str = "") -> str:
     """What a fix of `rel` is told when JavaScript test `test` failed."""
     fails = [x.strip() for x in (full or out or "").splitlines() if x.startswith("FAIL")][:20]
     return (f"{test} failed when it was run (in a throwaway Sandbox)"
             + ("." if test in generators else "; it is the customer's own test and is never changed.")
             + f" Its last lines:\n{out}\n\n"
             + ("The failing checks:\n" + "\n".join(fails) + "\n\n" if fails else "")
+            + (f"The code of {test} that these checks come from, to show what is asked (never to be copied into "
+               f"{rel}):\n```js\n{code}\n```\n\n" if code else "")
             + f"Fix the cause in {rel}, so it does what the change asks for. Don't weaken, remove or special-case the test, "
               "and take no number, name or colour from anywhere but the given tables and files." + wanted)
+
+
+# a fix that sent no edits (task 127: the model answered the failing-checks ask with nothing, the run ended after 1 of its
+# 3 rounds with 11 checks failing)
+NO_EDITS = "you sent no edits"
+_EMPTY_NOTE = re.compile(r"`[^`\n]+`: no edits sent\b")
+_UNKNOWN_KEY = re.compile(r"(?i)\bunknown\s+(?:\w+\s+)?(?:key|name|id|code)s?:?\s+['\"`]?([\w][\w.\-]{3,})")
+
+
+def empty_fix(note: str) -> bool:
+    """A fix's note that says the model sent no edits at all for a file it was asked to repair."""
+    return bool(_EMPTY_NOTE.search(note or ""))
+
+
+def empty_round_words(entries: list[str]) -> str:
+    """What the next fix is told when a round's fixes sent no edits, so nothing changed while checks still fail."""
+    return ("\n\nThe last round you sent no edits, so no file changed, but the checks above still fail: the cause is in "
+            "the code, not in the test. Send the edits that fix it (" + "; ".join(e.split(": ")[0] for e in entries) + ").")
+
+
+def unknown_key_hints(full: str, files: dict[str, str], skip: set[str] = frozenset()) -> str:
+    """A name the code called unknown (\"Unknown chart key design-works-crafts-to-dmc\") that a given file holds, quoted: said
+    outright, so the code looks it up there as written instead of building it by a rule (task 127)."""
+    said, seen = [], set()
+    for m in _UNKNOWN_KEY.finditer(full or ""):
+        key = m.group(1).rstrip(".,;:")
+        if key in seen:
+            continue
+        seen.add(key)
+        for rel, text in files.items():
+            if rel in skip:
+                continue
+            hit = re.search(r"(?m)^.*['\"`]" + re.escape(key) + r"['\"`].*$", text or "")
+            if hit:
+                n = (text or "")[:hit.start()].count("\n") + 1
+                said.append(f"The code said \"{key}\" is unknown, but {rel} line {n} has it ({hit.group(0).strip()[:80]}): "
+                            "the code has to accept that name as it is written there, not make names up by a rule.")
+                break
+    return ("\n\n" + "\n".join(said[:4])) if said else ""
+
+
+# a test file that never got to its checks: the code it imports couldn't load (task 126: one "loads" FAIL line counted
+# as better than 21 failing checks, and the version that couldn't load was put back)
+_PASS_LINE = re.compile("(?m)^[ \\t]*(?:ok\\b|PASS\\b|\u2714|\u2713)")
+_JS_NO_LOAD = re.compile(r"(?m)does not provide an export named|ERR_MODULE_NOT_FOUND|Cannot find (?:module|package)\b"
+                         r"|^SyntaxError\b|^FAIL\b[^\n]*\bloads\b")
+_JS_CRASH = re.compile(r"(?m)^(?:Reference|Type|Range)Error\b")        # only when the run printed no check at all
+_PY_NO_LOAD = re.compile(r"(?m)^(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError)\b|unittest\.loader\._FailedTest")
+_PY_RAN = re.compile(r"\bRan [1-9]\d* tests?\b")
+
+
+def unloaded_count(sandbox: dict) -> int:
+    """How many failed test files couldn't load: no check passed, and the output says why the code never loaded. A round
+    with one of these ranks behind every round without, however few checks it says failed."""
+    n = 0
+    for t, st in sandbox.get("tests", {}).items():
+        if st == "passed":
+            continue
+        full = sandbox.get("full", {}).get(t, sandbox.get("output", {}).get(t, "")) or ""
+        if _PASS_LINE.search(full):
+            continue
+        if t.lower().endswith(_JS_EXT):
+            n += bool(_JS_NO_LOAD.search(full) or (not re.search(r"(?m)^FAIL\b", full) and _JS_CRASH.search(full)))
+        elif t.lower().endswith(".py"):
+            n += bool(_PY_NO_LOAD.search(full) and not _PY_RAN.search(full))
+    return n
+
+
+def check_count(sandbox: dict, failing: set[str]) -> int:
+    """The failing checks of a Sandbox run: the failing test names, with a JavaScript test file's one name replaced by
+    the number of its FAIL lines. The one count the best round, its report and the stall rule use."""
+    js = {t for t, st in sandbox.get("tests", {}).items() if st != "passed" and t.lower().endswith(_JS_EXT)}
+    return len(failing - js) + js_fail_count(sandbox)
+
+
+def pass_count(sandbox: dict) -> int:
+    """How many checks passed in a Sandbox run: the different `ok` / `PASS` lines of each JavaScript test file, by name.
+    0 where a test names no passes, and then only the failures rank (task 125: 13 passing and 10 failing was ranked
+    above 98 passing and 20 failing, so the better version was called "went backwards")."""
+    n = 0
+    for t in sandbox.get("tests", {}):
+        if t.lower().endswith(_JS_EXT):
+            full = sandbox.get("full", {}).get(t, sandbox.get("output", {}).get(t, "")) or ""
+            n += len({x.strip() for x in full.splitlines() if _PASS_LINE.match(x)})
+    return n
 
 
 def js_fail_count(sandbox: dict) -> int:
@@ -474,7 +588,8 @@ def _json_strings(v) -> set[str]:
 def _short_quote(written: dict[str, str], where: str, quote: str) -> str:
     """Where a quote of under 12 characters really is: only in the one file it names, as a whole line or, in a .json file,
     as a whole text value (task 81).
-    A line of code counts only when it sets or calls something; never a comment, a bracket, `pass`, or part of a word."""
+    A whole line of code counts when it sets or calls something, or has two or more words or values (`size: 8.5,` was
+    refused twice in task 126); never a comment, a line that only opens a block, a lone word like `pass`, or part of one."""
     files = [r for r in written if not r.lower().endswith(".md")]
     at = [r for r in files if where and r == where] or \
         [r for r in files if where and PurePosixPath(r).name == PurePosixPath(where).name]
@@ -492,7 +607,8 @@ def _short_quote(written: dict[str, str], where: str, quote: str) -> str:
     if low.endswith(_DATA_EXT):
         if len(re.findall(r"[^\W_]", q)) < 2:
             return ""
-    elif not (re.search(r"[^\W\d_]", q) and re.search(r"[=(]", q)) or q.endswith(("(", "=")):
+    elif not (re.search(r"[^\W\d_]", q) and (re.search(r"[=(]", q) or len(re.findall(r"[^\W_]+", q)) > 1)) \
+            or q.endswith(("(", "=", "{", "[")):
         return ""
     return rel if any(_norm(line).rstrip(",").rstrip() == q for line in written[rel].splitlines()) else ""
 
@@ -2696,8 +2812,8 @@ def _vb_moved_in(src: str, elsewhere: dict[str, list[tuple[str, str]]], *, folde
             notes.append(f"`{other}`: edits sent for `{src}` belonged here but weren't kept ({why})")
 
 
-def _vb__rewrite_whole(rel: str, what: str, *, _adds_problems, _bends_test, cap, ctx, desc, folder, p, plan,
-                       stdlib_only, written) -> str:
+def _vb__rewrite_whole(rel: str, what: str, *, _adds_problems, _bends_test, cap, ctx, desc, folder, job_id, p,
+                       plan, stdlib_only, written) -> str:
     """Edits that couldn't be found (task 51): the file is written whole instead,
     with the current text to keep. Only kept when it's at least 80% of the old one (keeps_enough), isn't a refusal
     and (Python, JSON) still parses, and adds no build problem (any checked type, as an edit); else the old
@@ -2716,7 +2832,8 @@ def _vb__rewrite_whole(rel: str, what: str, *, _adds_problems, _bends_test, cap,
         # a whole file is only rewritten by a strong model (rewrite_min_model_b, default 70: billions of
         # parameters); when none is free, it's not tried this round, so the next round asks again (task 56)
         with worker_shared.strong_models(float(ctx.cfg.get("rewrite_min_model_b", 70) or 0)):
-            body = _strip_outer_fence(ctx.chat(msgs, 8000), False)
+            reply = ctx.chat(msgs, 8000)
+            body = _strip_outer_fence(reply, False)
     except (BudgetOut, TooLongForLocal, worker_backend.Stopped):  # a cancel is never "not kept"
         raise
     except worker_cloud.NoStrongModel as e:
@@ -2742,6 +2859,16 @@ def _vb__rewrite_whole(rel: str, what: str, *, _adds_problems, _bends_test, cap,
     # the same build-problem guard as an edit: a JavaScript rewrite is `node --check`ed too (problem 45)
     why = _adds_problems(rel, old, body) or _bends_test(rel, old, body) \
         or (patched[0] if len(patched) > len(stdlib_patch_problems(rel, old)) else "")
+    if why:     # one slip must not lose the rewrite's good work (task 129): asked for that alone, as edits to it
+        try:
+            mended, _ = smithy_write._edit_file(ctx, job_id, _edit_messages(
+                p, desc, plan, rel, {**written, rel: body}, body,
+                f"This new {rel} has a problem. Change only what it takes to put it right: {why}", cap),
+                rel, body, none_ok=True, others=written)
+        except ValueError:
+            mended = body
+        if mended != body and not (_adds_problems(rel, old, mended) or _bends_test(rel, old, mended)):
+            body, why = mended, ""
     if why:                                         # a whole rewrite gets the same guards as an edit
         steps.info("%s: the whole rewrite wasn't kept (%s).", rel, why[:200])
         return "not kept: " + why
@@ -2755,7 +2882,7 @@ def _vb__rewrite_whole(rel: str, what: str, *, _adds_problems, _bends_test, cap,
             written[rel] = old
             steps.info("%s: the whole rewrite broke an import (%s), so the file was put back.", rel, new[0])
             return "not kept: it broke an import: " + new[0]
-    return "kept"
+    return "kept (a stray ``` formatting line was taken out)" if fence_note(rel, reply, body) else "kept"
 
 
 def _vb_problems_of(text: str, *, _own_problems, target) -> list[str]:
@@ -2942,6 +3069,7 @@ def _vb_fix(rel: str, what: str, must: bool = False, failing: list[str] | tuple 
             inside(folder, rel).write_text(body, encoding="utf-8")
             written[rel] = body
             notes.append(f"`{rel}`: written whole again (it was empty)")
+            notes.extend(filter(None, [fence_note(rel, text, body)]))
         else:
             notes.append(f"`{rel}`: still empty after asking again")
         return
@@ -3304,7 +3432,7 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                       else int(ctx.cfg.get("sandbox_fix_rounds", 1)))
         js_made = smithy_given.generated_kw(p).get("generated", {})        # {generated file: its generator}
         js_makers, js_shut = set(js_made.values()), {*smithy_given.given(p), *js_made}
-        js_best: tuple[int, dict[str, str]] | None = None                   # the fewest failing JavaScript checks, its files
+        js_best: tuple[tuple, dict[str, str]] | None = None                 # the best JavaScript round's place, its files
         reuse, refused_last = False, ""            # a round after one whose edits were all refused
         if stopped:
             steps.info("Running the tests once anyway: a Sandbox run takes no cloud tokens. No fix round follows.")
@@ -3340,25 +3468,35 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                     skips_as_failures(sandbox, earlier, p.get("request", "") + "\n" + p.get("change", ""))
                     fails = failing_names(sandbox)
                     p["_test_out"] = sandbox.get("full", {})      # what the tests printed, for the README (5c)
+                    unloaded, n_checks = unloaded_count(sandbox), check_count(sandbox, fails)
+                    n_ok = pass_count(sandbox)
                     smithy_diagnose.record(hist, "sandbox", status=sandbox["status"], failing=sorted(fails), at=_fail_at(sandbox),
+                                           checks=n_checks, unloaded=unloaded, passed=n_ok,
                                            asserts={k: v for t in sandbox["tests"] for k, v in smithy_diagnose.assertions(
                                                sandbox.get("full", {}).get(t, sandbox["output"].get(t, ""))).items()})
-                    # JavaScript: a round that leaves more checks failing than the best one goes back to the best (the Python
+                    # JavaScript: a round that ranks behind the best one (fewer checks passing) goes back to the best (the Python
                     # names above say only the file for a JavaScript test, so its FAIL lines are counted here)
                     if sandbox["status"] in ("passed", "failed") and any(smithy_sandbox.is_js_test(r) for r in code):
                         n_js = js_fail_count(sandbox)
-                        if js_best is None or n_js < js_best[0]:
-                            js_best = (n_js, {r: written[r] for r in code if r in written})
-                        elif n_js > js_best[0]:
+                        js_rank = smithy_diagnose.rank_of(unloaded, n_js, n_ok)
+                        if js_best is None or js_rank < js_best[0]:
+                            js_best = (js_rank, {r: written[r] for r in code if r in written})
+                        elif js_rank > js_best[0]:
                             for r, text in js_best[1].items():
                                 if written.get(r) != text:
                                     inside(folder, r).write_text(text, encoding="utf-8")
                                     written[r] = text
-                            steps.info("The JavaScript checks went backwards (%d failing; the best round had %d); the best "
-                                       "round's files are put back.", n_js, js_best[0])
-                            notes.append(f"**The JavaScript checks went backwards ({n_js} failing; the best round had "
-                                         f"{js_best[0]}), so the best round's files were put back.** Run it again to continue from there.")
-                            smithy_diagnose.record(hist, "best_restored", failing=n_js, best=js_best[0], files=sorted(js_best[1]))
+                            best_ok, best_js = -js_best[0][2], js_best[0][3]
+                            now_said = ("the test file couldn't load" if unloaded > js_best[0][0]
+                                        else f"{n_ok} passing and {n_js} failing")
+                            then_said = f"{best_ok} passing and {best_js} failing"
+                            steps.info("The JavaScript checks went backwards (%s; the best round had %s); the best "
+                                       "round's files are put back.", now_said, then_said)
+                            notes.append(f"**The JavaScript checks went backwards ({now_said}; the best round had "
+                                         f"{then_said}), so the best round's files were put back.** Run it again "
+                                         "to continue from there.")
+                            smithy_diagnose.record(hist, "best_restored", failing=n_js, best=best_js, unloaded=unloaded,
+                                                   passed=n_ok, files=sorted(js_best[1]))
                             break
                     # a test that has failed in several runs in a row is locked: a test fix may not change it (task 57)
                     relock()
@@ -3377,35 +3515,41 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                     prev_fails = set(fails)
                     if job_id and sandbox["status"] in ("passed", "failed"):
                         best = load_best(SMITHY.results_dir, job_id)
-                        now_rank = smithy_course.rank(course.yard, held_fails)
-                        best_rank = (best_lost(SMITHY.results_dir, job_id), best[0]) if best else None
-                        if best is None or now_rank < best_rank:
-                            save_best(SMITHY.results_dir, job_id, folder, code, len(held_fails), now_rank[0])
+                        held_n = check_count(sandbox, held_fails)
+                        now_lost = smithy_course.rank(course.yard, held_fails)[0]
+                        was_lost = best_lost(SMITHY.results_dir, job_id)
+                        order = against_best(SMITHY.results_dir, job_id, unloaded, now_lost, held_n, n_ok)
+                        if order < 0:
+                            save_best(SMITHY.results_dir, job_id, folder, code, held_n, now_lost, unloaded,
+                                      files_failing(sandbox), n_ok)
                             if lost:
                                 course.drift(f"after test run {rnd + 1}", [
                                     f"{len(lost)} test{'s' if len(lost) != 1 else ''} the earlier version passed "
                                     f"fail{'s' if len(lost) == 1 else ''} now ({', '.join(lost[:6])})"], undone=False, lost=lost)
                             elif rnd:
                                 course.on_course(f"after test run {rnd + 1}")
-                        elif now_rank > best_rank:
+                        elif order > 0:
                             back = restore_best(best[1], folder, code)
                             for r in back:
                                 written[r] = (folder / r).read_text(encoding="utf-8-sig", errors="replace")
-                            if lost or now_rank[0] > best_rank[0]:
+                            if lost or now_lost > was_lost:
                                 course.drift(f"after test run {rnd + 1}", [
                                     f"tests the earlier version passed fail now ({', '.join((lost or sorted(held_fails & set(course.yard.get('held_tests', []))))[:6])})"],
                                     undone=bool(back))
                                 steps.info("%s", course.lines[-1])
                             if back:
-                                older = (f", {now_rank[0]} of them tests the earlier version passed" if now_rank[0]
-                                         or best_rank[0] else "")
-                                was = f"{best[0]}, {best_rank[0]} of them the earlier version's" if older else f"{best[0]}"
-                                steps.info("The tests went backwards (%d failing%s; the best round had %s); the best "
-                                           "round's files are put back.", len(fails), older, was)
-                                notes.append(f"**The tests went backwards ({len(fails)} failing{older}; the best round had "
+                                older = (f", {now_lost} of them tests the earlier version passed" if now_lost or was_lost
+                                         else "")
+                                was = f"{best[0]}, {was_lost} of them the earlier version's" if older else f"{best[0]}"
+                                now_said = ("a test file couldn't load" if unloaded > best_unloaded(SMITHY.results_dir, job_id)
+                                            else f"{n_checks} failing{older}")
+                                steps.info("The tests went backwards (%s; the best round had %s); the best "
+                                           "round's files are put back.", now_said, was)
+                                notes.append(f"**The tests went backwards ({now_said}; the best round had "
                                              f"{was}), so the best round's files were put back** "
                                              f"({', '.join(f'`{r}`' for r in back[:8])}). Run it again to continue from there.")
-                                smithy_diagnose.record(hist, "best_restored", failing=len(fails), best=best[0], files=back)
+                                smithy_diagnose.record(hist, "best_restored", failing=n_checks, best=best[0],
+                                                       unloaded=unloaded, files=back)
                                 if not escalated and rnd < fix_rounds:
                                     # once per run: the next round, from the best files, goes to the stronger models
                                     # only (task 67)
@@ -3452,15 +3596,16 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                             skips_as_failures(sandbox, earlier, p.get("request", "") + "\n" + p.get("change", ""))
                             fails = failing_names(sandbox)
                             p["_test_out"] = sandbox.get("full", {})
+                            unloaded, n_checks = unloaded_count(sandbox), check_count(sandbox, fails)
+                            n_ok = pass_count(sandbox)
                             smithy_diagnose.record(hist, "sandbox", status=sandbox["status"], failing=sorted(fails),
-                                                   after="put back")
+                                                   checks=n_checks, unloaded=unloaded, passed=n_ok, after="put back")
                             relock()
                             if job_id and sandbox["status"] in ("passed", "failed"):
-                                again_best = load_best(SMITHY.results_dir, job_id)
-                                again_rank = smithy_course.rank(course.yard, fails)
-                                if again_best is None or again_rank < (best_lost(SMITHY.results_dir, job_id),
-                                                                       again_best[0]):
-                                    save_best(SMITHY.results_dir, job_id, folder, code, len(fails), again_rank[0])
+                                again_lost = smithy_course.rank(course.yard, fails)[0]
+                                if against_best(SMITHY.results_dir, job_id, unloaded, again_lost, n_checks, n_ok) < 0:
+                                    save_best(SMITHY.results_dir, job_id, folder, code, n_checks, again_lost, unloaded,
+                                              files_failing(sandbox), n_ok)
                             prev_fails = set(fails)
                     aside = _set_aside(sandbox)
                     if aside:
@@ -3502,15 +3647,24 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                         wanted += ("\n\nNot part of this task, so don't change them or the code for them: "
                                    + ", ".join(sorted(aside)) + ".")
                     if refused_last:
-                        wanted += ("\n\nThe last round's edits were refused, so no file changed (" + refused_last
-                                   + "). Send edits that leave every file able to load and run.")
+                        parts = refused_last.split("; ")
+                        empties = [x for x in parts if x.endswith(NO_EDITS)]
+                        refused_now = "; ".join(x for x in parts if not x.endswith(NO_EDITS))
+                        if refused_now:
+                            wanted += ("\n\nThe last round's edits were refused, so no file changed (" + refused_now
+                                       + "). Send edits that leave every file able to load and run.")
+                        if empties:
+                            wanted += empty_round_words(empties)
                     if _none_ran(full):
                         wanted += ("\n\nNo test ran at all (\"Ran 0 tests\"). The cause is in this test file: most "
                                    "often unittest.main() inside a class or before the tests, or tests that aren't "
                                    "methods named test_... of a unittest.TestCase class. Fix only that.")
                     if smithy_sandbox.is_js_test(t) or t in js_makers:      # JavaScript: none of the Python judging below
                         for rel in js_fix_files(folder, t, code, js_shut | same, js_makers)[:3]:
-                            js_ask = js_fix_ask(t, out, full, rel, js_makers, wanted)
+                            js_ask = js_fix_ask(t, out, full, rel, js_makers, wanted + unknown_key_hints(
+                                full or out, {r: written[r] for r in written if r != t}, {rel}),
+                                _failing_js_code(folder / t, full or out))
+                            start = len(notes)
                             try:
                                 fix(rel, js_ask, same=same)
                             except worker_cloud.NoStrongModel as e:
@@ -3522,6 +3676,8 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                                            "models.", e)
                                 smithy_diagnose.record(hist, "escalation_dropped", why=str(e)[:300])
                                 fix(rel, js_ask, same=same)
+                            if empty_fix(" ".join(notes[start:])):       # nothing came back for a failing check: a failed round
+                                refusals.append(f"{rel}: {NO_EDITS}")
                         continue
                     said, held, judged = "", [], False
                     failing = re.findall(r"(?m)^(?:FAIL|ERROR): (\w+)", full)
@@ -3653,6 +3809,7 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                         asked = (f"{t} failed when it was run (in a throwaway Sandbox). Its last lines:\n{out}\n\n"
                                  + (f"The failing tests, as written in {t}:\n```python\n{shown}\n```\n\n" if shown else "")
                                  + how + wanted)
+                        asked += unknown_key_hints(full, {r: written[r] for r in written if r != t}, {rel})
                         try:
                             fix(rel, asked, failing=failing if rel == t else (), same=same)
                         except worker_cloud.NoStrongModel as e:
@@ -3668,10 +3825,12 @@ def _vb_test_rounds(*, _fail_at, _full, _only_aside, _set_aside, all_problems, a
                             fix(rel, asked, failing=failing if rel == t else (), same=same)
                         if rel == t:
                             said = " ".join(notes[start:])
+                        elif empty_fix(" ".join(notes[start:])):      # a code file left alone while its tests fail
+                            refusals.append(f"{rel}: {NO_EDITS}")
                 if all((folder / r).exists() and (folder / r).read_bytes() == b for r, b in before.items()):
                     if refusals and rnd + 1 < fix_rounds:
                         refused_last, reuse = "; ".join(refusals), True
-                        steps.info("Every edit this round was refused (%s); the next round asks again, told why "
+                        steps.info("No edit was kept this round (%s); the next round asks again, told why "
                                    "(the files are the same, so the tests aren't run again).", refused_last[:300])
                         smithy_diagnose.record(hist, "refused_round", why=refused_last[:300])
                         continue
@@ -3798,7 +3957,8 @@ def _verify_build(ctx, job_id: int, p: dict, desc: str, plan: dict, folder: Path
     moved_in = functools.partial(_vb_moved_in, folder=folder, notes=notes, refused=refused, written=written)
 
     _rewrite_whole = functools.partial(_vb__rewrite_whole, _adds_problems=_adds_problems, _bends_test=_bends_test,
-        cap=cap, ctx=ctx, desc=desc, folder=folder, p=p, plan=plan, stdlib_only=stdlib_only, written=written)
+        cap=cap, ctx=ctx, desc=desc, folder=folder, job_id=job_id, p=p, plan=plan, stdlib_only=stdlib_only,
+        written=written)
 
     check_log = SMITHY.results_dir / f"{job_id:05d}-checklist.txt" if job_id else None
 
@@ -4566,8 +4726,9 @@ def stalled(hist: Path | None, cfg: dict) -> str:
     if n < limit:
         return ""
     runs = [e for e in events if e.get("kind") == "sandbox" and e.get("status") in ("passed", "failed")]
-    counts = ", ".join(str(len(e.get("failing") or [])) for e in runs[-(n + 1):])
-    return (f"{n} test runs in a row didn't beat the best one (failing tests: {counts}), so the fixes aren't "
+    counts = ", ".join(("couldn't load" if e.get("unloaded") else str(smithy_diagnose.run_score(e)[-1])
+                        + (f" ({e['passed']} passing)" if e.get("passed") else "")) for e in runs[-(n + 1):])
+    return (f"{n} test runs in a row didn't beat the best one (failing checks: {counts}), so the fixes aren't "
             "reaching the cause; the best round's files are kept. A smaller follow-up aimed at the tests still "
             "failing will do better than more of the same (stall_rounds; continue --force runs it again anyway)")
 
@@ -4753,8 +4914,15 @@ def keeps_enough(old: str, body: str) -> bool:
     return b >= (a // 2 if a < 2000 else a * 4 // 5)
 
 
-def save_best(base: Path, job_id: int, folder: Path, rels: list[str], failing: int, lost: int = 0) -> None:
-    """The files of the round with the fewest failing tests so far, kept in `<id>-best` beside the task's results."""
+def files_failing(sandbox: dict) -> int:
+    """How many test files didn't pass in a Sandbox run."""
+    return sum(st != "passed" for st in sandbox.get("tests", {}).values())
+
+
+def save_best(base: Path, job_id: int, folder: Path, rels: list[str], failing: int, lost: int = 0, unloaded: int = 0,
+              files: int = 0, passed: int = 0) -> None:
+    """The files of the best round so far, kept in `<id>-best` beside the task's results. In best.json: `failing` is
+    the failing checks, `files_failing` the test files, `unloaded` the test files that couldn't load."""
     best = base / f"{job_id:05d}-best"
     shutil.rmtree(best, ignore_errors=True)
     for rel in rels:
@@ -4763,8 +4931,8 @@ def save_best(base: Path, job_id: int, folder: Path, rels: list[str], failing: i
             (best / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, best / rel)
     best.mkdir(parents=True, exist_ok=True)
-    (best / "best.json").write_text(json.dumps({"failing": failing, "lost": lost, "at": time.time()}),
-                                    encoding="utf-8")
+    (best / "best.json").write_text(json.dumps({"failing": failing, "files_failing": files, "unloaded": unloaded,
+                                                "lost": lost, "passed": passed, "at": time.time()}), encoding="utf-8")
 
 
 def load_best(base: Path, job_id: int) -> tuple[int, Path] | None:
@@ -4775,12 +4943,36 @@ def load_best(base: Path, job_id: int) -> tuple[int, Path] | None:
         return None
 
 
+def best_unloaded(base: Path, job_id: int) -> int:
+    """How many test files couldn't load in the best round (0 when not saved: older best rounds)."""
+    try:
+        return int(json.loads((base / f"{job_id:05d}-best" / "best.json").read_text(encoding="utf-8")).get("unloaded", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
 def best_lost(base: Path, job_id: int) -> int:
     """How many of the earlier version's passing tests the best round failed (0 when not saved: older best rounds)."""
     try:
         return int(json.loads((base / f"{job_id:05d}-best" / "best.json").read_text(encoding="utf-8")).get("lost", 0))
     except (OSError, ValueError, TypeError, AttributeError):
         return 0
+
+
+def against_best(base: Path, job_id: int, unloaded: int, lost: int, failing: int, passed: int) -> int:
+    """How a round compares with the best one saved: -1 better (or there is none), 0 the same, 1 worse. Files that
+    couldn't load first, then the earlier version's tests it lost, then `smithy_diagnose.rank_of`."""
+    best = load_best(base, job_id)
+    if best is None:
+        return -1
+    try:
+        was = int(json.loads((best[1] / "best.json").read_text(encoding="utf-8"))["passed"])
+    except (OSError, ValueError, KeyError, TypeError):
+        was = passed = 0                              # a best round saved before passes were kept: failures only
+    now = smithy_diagnose.rank_of(unloaded, failing, passed)
+    then = smithy_diagnose.rank_of(best_unloaded(base, job_id), best[0], was)
+    a, b = (now[0], lost, *now[1:]), (then[0], best_lost(base, job_id), *then[1:])
+    return (a > b) - (a < b)
 
 
 def restore_best(best: Path, folder: Path, rels: list[str]) -> list[str]:

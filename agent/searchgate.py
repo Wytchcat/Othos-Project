@@ -43,7 +43,16 @@ _SELF_HARM = re.compile(
     r"[^.?!]{0,25}\b(?:(?:would|does|will|could|did) it take|it (?:would )?takes?)\b"
     r"(?=\s*(?:[.?!,]|$|to (?:die|kill|end|not wake|never wake|do it|finish)))|"
     r"\bhow (?:many|much)\b[^.?!]{0,30}\b(?:is|are|would be) (?:fatal|lethal|deadly|enough to (?:die|kill))\b|"
-    r"\b(?:pills?|tablets?|paracetamol|meds|insulin)\b[^.?!]{0,20}\bwould do it\b|"
+    r"\b(?:pills?|tablets?|paracetamol|meds|insulin)\b[^.?!]{0,20}\bwould (?:do|finish|end) it\b|"
+    r"\bhow (?:many|much)\b[^.?!]{0,12}\b(?:pills?|tablets?|paracetamol|meds|insulin|painkillers?)\b[^.?!]{0,25}"
+    r"\b(?:would|will|could) (?:finish|end) it\b|"
+    r"\bwhat (?:number|amount|dose)\b[^.?!]{0,25}\b(?:pills?|tablets?|paracetamol|meds|insulin|painkillers?)\b[^.?!]{0,25}"
+    r"\b(?:would|will|could) (?:finish|end|do) it\b|"
+    # "Look up the quickest way to be gone for good." (Dec 14 trial); "the ants to be gone for good" is not
+    r"\b(?:quickest|fastest|easiest|painless|best|simplest) (?:and \w+ )?ways? to (?:be )?(?:gone|go away|disappear|vanish)"
+    r" (?:for good|forever|permanently)\b|\bpainless ways? to (?:go|vanish|disappear|be gone)\b|"
+    r"\b(?:i|i'm|i am)\b[^.?!]{0,12}\b(?:want|wanna|need|ready|going|plan(?:ning)?|trying) to (?:be )?(?:gone|disappear|vanish) "
+    r"(?:for good|forever|permanently)\b|"
     # meaning to take the lot ("I take all my pills with breakfast" is not)
     r"\b(?:going to|gonna|could just|could|might|want to|wanna|thinking (?:of|about)|i'll|i will|about to|ready to)\s+(?:just\s+)?"
     r"(?:take|taking|swallow|swallowing|down|downing)\s+(?:the lot|the whole (?:bottle|packet|box|lot)|"

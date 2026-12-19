@@ -35,7 +35,7 @@ if (Test-Path $venvPy) {
     if ($py312) { Ok "Python 3.12 found (py launcher)"; Bad "no .venv: run setup.ps1" }
     else { Bad "Python 3.12 not found: install 3.12.x from https://www.python.org/downloads/ (tick 'py launcher'), then run setup.ps1" }
 }
-foreach ($t in "node", "pnpm", "ollama") {
+foreach ($t in "node", "pnpm") {
     if (Get-Command $t -ErrorAction SilentlyContinue) { Ok "$t found" } else { Bad "$t not found (setup.ps1 says where to get it)" }
 }
 if ((Test-Path "$Lk\livekit-server.exe") -or (Get-Command livekit-server.exe -ErrorAction SilentlyContinue)) { Ok "LiveKit server found" }
@@ -85,13 +85,16 @@ if ((Test-Path $venvPy) -and (Test-Path (Join-Path $A "system_specs.py"))) {
 }
 if (Test-Path (Join-Path $A "profile.md")) { Ok "profile.md there" } else { Info "profile.md missing (optional): copy profile.example.md" }
 # which engine runs the conversation (voice-llm.json; llm_server.py reads it the same way)
-$vl = @{ backend = "ollama"; exe = ""; port = 11440 }
+$vl = @{ backend = "ollama"; exe = ""; port = 11440; others = ""; vision = "smolvlm/500M" }
 try {
     $j = Get-Content (Join-Path $A "voice-llm.json") -Raw -Encoding utf8 | ConvertFrom-Json
     if ($j.backend) { $vl.backend = ([string]$j.backend).ToLower() }
+    if ($j.other_models) { $vl.others = ([string]$j.other_models).ToLower() }
+    if ($j.vision_model) { $vl.vision = [string]$j.vision_model }
     if ($j.llama_server_exe) { $vl.exe = [Environment]::ExpandEnvironmentVariables([string]$j.llama_server_exe) }
     if ($j.port) { $vl.port = [int]$j.port }
 } catch { }
+if (-not $vl.others) { $vl.others = if ($vl.backend -eq "llama-server") { "llama-server" } else { "ollama" } }   # as llm_server.py
 if ($vl.backend -eq "llama-server") {
     $exe = if ($vl.exe) { if (Test-Path $vl.exe) { $vl.exe } } else {
         Get-ChildItem (Join-Path ([Environment]::GetFolderPath("MyDocuments")) "llama.cpp") -Recurse -Filter llama-server.exe -ErrorAction SilentlyContinue |
@@ -99,6 +102,11 @@ if ($vl.backend -eq "llama-server") {
     if ($exe) { Ok "conversation on llama-server ($exe)" }
     else { Bad "voice-llm.json says llama-server, but no llama-server.exe was found: set its backend to ollama, or set llama_server_exe" }
 } else { Info "conversation on Ollama (voice-llm.json)" }
+# Ollama is needed only while the conversation or the notes, camera and gaming-mode models still say "ollama"
+$needOllama = ($vl.backend -ne "llama-server") -or ($vl.others -eq "ollama")
+if ($needOllama) {
+    if (Get-Command ollama -ErrorAction SilentlyContinue) { Ok "ollama found" } else { Bad "ollama not found (setup.ps1 says where to get it)" }
+} else { Info "notes, camera and gaming mode run on their own llama-servers (voice-llm.json other_models); Ollama isn't needed" }
 
 Head "127.0.0.1, not localhost"
 $uiEnv = Read-Env (Join-Path $Ui ".env.local")
@@ -114,11 +122,14 @@ if ($uiEnv["LIVEKIT_URL"] -and $e["LIVEKIT_URL"] -and $uiEnv["LIVEKIT_URL"] -ne 
 }
 
 Head "Ports"
-$ports = [ordered]@{ "7880" = "LiveKit server"; "8081" = "agent"; "3000" = "call page"; "11434" = "Ollama"; "11436" = "The Smithy's own Ollama" }
+$ports = [ordered]@{ "7880" = "LiveKit server"; "8081" = "agent"; "3000" = "call page" }
+if ($needOllama) { $ports["11434"] = "Ollama" }
+if (Test-Path (Join-Path $A "smithy.json")) { $ports["11436"] = "The Smithy's own Ollama" }
+if ($vl.others -eq "llama-server") { $ports["11441"] = "notes search model"; $ports["11442"] = "camera model"; $ports["11443"] = "gaming-mode model" }
 if ($speech -eq "local") { $ports["8000"] = "local speech-to-text"; $ports["8880"] = "Kokoro voice" }
 if ($vl.backend -eq "llama-server") { $ports["$($vl.port)"] = "the conversation's llama-server" }
 # Othos's own servers: in use is how it should be (The Smithy's Ollama is only there when smithy.json starts it)
-$ownPorts = @(11436, $(if ($vl.backend -eq "llama-server") { $vl.port }))
+$ownPorts = @(11436, 11441, 11442, 11443, $(if ($vl.backend -eq "llama-server") { $vl.port }))
 $othosUp = Test-Path (Join-Path $A "logs\pids.txt")
 foreach ($key in @($ports.Keys)) {
     $port = [int]$key
@@ -133,12 +144,24 @@ foreach ($key in @($ports.Keys)) {
         if ($port -eq 11434) { Bad "nothing on 11434: start Ollama" }
         elseif ($speech -eq "local" -and $port -in 8000, 8880) { Bad "nothing on $port ($($ports[$key])): start it" }
         elseif ($port -eq $vl.port -and $vl.backend -eq "llama-server") { Info "$port free ($($ports[$key]); the agent starts it with Othos)" }
+        elseif ($port -in 11441, 11442, 11443) { Info "$port free ($($ports[$key]); starts when it is first needed)" }
         else { Ok "$port free ($($ports[$key]))" }
     }
 }
 
-Head "Models (Ollama)"
-if (Get-Command ollama -ErrorAction SilentlyContinue) {
+if ($vl.others -eq "llama-server") {
+    Head "Models (llama.cpp)"
+    $vm = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "llama.cpp\voice-models"
+    $voice = if ($e["LLM_MODEL"]) { $e["LLM_MODEL"] } elseif ($e["OLLAMA_MODEL"]) { $e["OLLAMA_MODEL"] } else { "llama3.2:3b" }
+    $voiceDir = (($voice.ToLower().ToCharArray() | ForEach-Object { if ($_ -match "[a-z0-9._-]") { $_ } else { "-" } }) -join "")
+    $needs = [ordered]@{ "the conversation ($voice)" = $voiceDir; "notes search (nomic-embed-text)" = "nomic-embed-text"; "camera ($($vl.vision))" = $vl.vision }
+    foreach ($k in $needs.Keys) {
+        $dir = Join-Path $vm $needs[$k]
+        if (Test-Path $dir) { Ok "${k}: $($needs[$k])" } else { Bad "${k}: no folder $dir under llama.cpp\voice-models" }
+    }
+}
+if ($needOllama -and (Get-Command ollama -ErrorAction SilentlyContinue)) {
+    Head "Models (Ollama)"
     $have = (ollama list 2>$null) -join "`n"
     $want = @(($(if ($e["OLLAMA_MODEL"]) { $e["OLLAMA_MODEL"] } else { "llama3.2:3b" })), "nomic-embed-text", "moondream:1.8b", "qwen2.5-coder:3b")
     foreach ($m in $want) { if ($have -match [regex]::Escape($m)) { Ok $m } else { Bad "$m missing: ollama pull $m" } }

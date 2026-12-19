@@ -24,6 +24,7 @@ import warnings
 from pathlib import Path, PurePosixPath
 
 import smithy_checkers
+import smithy_imports_js
 import smithy_langs
 import worker_shared
 from smithy_write import left_body_problems
@@ -319,6 +320,10 @@ def build_problems(folder: Path, rels: list[str], stdlib_only: bool = False,
             checked.append(f"C# compiled together ({len(cs)} file{'s' if len(cs) != 1 else ''}"
                            + (f", as {script['script']} compiles it: /target:{script['target']}" if script else "")
                            + ")")
+    found, looked = smithy_imports_js.problems(folder, rels)      # an import nothing exports: the file can't load
+    problems += found
+    if looked:
+        checked.append(f"JavaScript imports from local files are really exported ({looked})")
     ps = [r for r in rels if r.lower().endswith((".ps1", ".psm1"))]
     if ps:
         errs = _ps_errors(folder, ps)

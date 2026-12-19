@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import base64
 import hashlib
 import json
@@ -56,6 +57,10 @@ import notes_intent  # what the user wants done with notes, from their own words
 import llm_server  # the conversation on llama-server when voice-llm.json says so (a prompt top that never changes)
 import searchctx  # searches keep the topic and the user's town: searchctx.py
 import searchgate  # turns that must not start a web search (it only takes searches away): searchgate.py
+import search_flow  # one search action per turn, from the new understanding (SEARCH_FLOW)
+import understand_model  # ...rules first, the small model only for what they call plain talk
+from search_state import Offer, Request, SearchState  # where the search stands
+import opera_browser  # the AI-only Opera, driven over its local debug port (opera_browser.py)
 import turnguard  # what stops what: one table for the guards code checks before it acts (turnguard.py)
 import library  # the user's own saved reference pages: library.py
 import google_tools  # Google Calendar (read-only) once connected: google_tools.py, google-connect.ps1
@@ -91,6 +96,9 @@ NOTES_DIR = BRAIN_DIR / "notes"
 NOTES_DIR.mkdir(parents=True, exist_ok=True)
 
 _tavily = None  # AsyncTavilyClient, made on first search
+# SEARCH_ENGINE=opera in .env: web searches try the AI-only Opera first (opera_browser.search); when it errors or finds
+# nothing (a robot check), the same search goes to Tavily/Brave as before. Unset = as before.
+USE_OPERA = os.getenv("SEARCH_ENGINE", "").strip().lower() == "opera"
 # Tavily credits (the user, Nov 10): free sources come first (sources.py); Othos says so
 # at call start once the month's use reaches OTHOS_TAVILY_WARN, and stops using Tavily at
 # the limit (the plan's, or OTHOS_TAVILY_LIMIT) instead of running into paid overage.
@@ -107,6 +115,15 @@ def _tavily_out() -> bool:
 async def _tavily_search(**kw) -> dict:
     """Every Tavily search goes through here, so the month's credits are counted."""
     global _tavily, _tavily_used
+    if USE_OPERA:    # Opera first (same answer shape; news-style asks get the past week); Tavily when it can't
+        recent = bool(kw.get("topic") == "news" or kw.get("time_range") or kw.get("start_date"))
+        try:
+            got = await opera_browser.search(kw.get("query", ""), int(kw.get("max_results") or 5), recent)
+            if got.get("results"):
+                return got
+            log.info("Opera search found nothing (robot check?); using Tavily")
+        except Exception as e:
+            log.info("Opera search failed (%s); using Tavily", e)
     if _tavily_out():
         raise RuntimeError("this month's Tavily credits are used up")
     if _tavily is None:
@@ -434,6 +451,14 @@ def _embed_body(texts: list[str]) -> dict:
 
 def _embed_sync(texts: list[str], timeout: float = 30) -> list | None:
     try:
+        if llm_server.others_enabled():
+            # the notes model on its own llama-server (llm_server.py, Dec 18); started here if it isn't running yet
+            if not llm_server.other_start("embed", wait=timeout):
+                return None
+            r = httpx.post(f"{llm_server.other_root('embed')}/v1/embeddings", json={"input": texts}, timeout=timeout)
+            r.raise_for_status()
+            vecs = llm_server.embeddings_from(r.json())
+            return vecs if vecs and len(vecs) == len(texts) else None
         r = httpx.post(f"{_OLLAMA_ROOT}/api/embed", json=_embed_body(texts), timeout=timeout)
         r.raise_for_status()
         return r.json()["embeddings"]
@@ -443,13 +468,26 @@ def _embed_sync(texts: list[str], timeout: float = 30) -> list | None:
 
 
 _embed_client = None  # made once per process: setting one up costs ~250 ms here
+_embed_start_asked = False  # the notes model is asked to start once per process when a search finds it not running
 
 
 async def _embed_async(texts: list[str], timeout: float = 3) -> list | None:
-    global _embed_client
+    global _embed_client, _embed_start_asked
     try:
         if _embed_client is None:
             _embed_client = httpx.AsyncClient()
+        if llm_server.others_enabled():
+            try:
+                r = await _embed_client.post(f"{llm_server.other_root('embed')}/v1/embeddings", json={"input": texts},
+                                             timeout=httpx.Timeout(timeout, connect=0.5))  # local
+            except httpx.ConnectError:
+                if not _embed_start_asked:      # not running: start it for the next search; this one is keyword-only
+                    _embed_start_asked = True
+                    asyncio.get_running_loop().run_in_executor(None, llm_server.other_start, "embed")
+                raise
+            r.raise_for_status()
+            vecs = llm_server.embeddings_from(r.json())
+            return vecs if vecs and len(vecs) == len(texts) else None
         r = await _embed_client.post(f"{_OLLAMA_ROOT}/api/embed", json=_embed_body(texts),
                                      timeout=httpx.Timeout(timeout, connect=0.5))  # Ollama is local
         r.raise_for_status()
@@ -611,15 +649,15 @@ def _warm_models() -> None:
     try:
         if llm_server.enabled():
             # the conversation runs on llama-server (llm_server.py): start it; Ollama keeps notes search and the camera
-            if not llm_server.start(os.getenv("OLLAMA_MODEL", "llama3.2:3b")):
+            if not llm_server.start(llm_server.model_name()):
                 log.warning("llama-server isn't running: calls can't get replies until it does (voice-llm.json)")
-            else:
+            elif not llm_server.others_enabled():
                 # Ollama's own copy of the same model would stay loaded (keep_alive -1m) and double the memory
                 httpx.post(f"{_OLLAMA_ROOT}/api/generate", timeout=30,
-                           json={"model": os.getenv("OLLAMA_MODEL", "llama3.2:3b"), "keep_alive": 0})
+                           json={"model": llm_server.model_name(), "keep_alive": 0})
         else:
             httpx.post(f"{_OLLAMA_ROOT}/api/generate", timeout=60,
-                       json={"model": os.getenv("OLLAMA_MODEL", "llama3.2:3b"), "keep_alive": KEEP_ALIVE})
+                       json={"model": llm_server.model_name(), "keep_alive": KEEP_ALIVE})
         if not backfill_note_vectors():
             _embed_sync(["search_query: warm up"])
     except Exception as e:
@@ -653,6 +691,9 @@ _CLAIMS = ("let me check", "let me look", "let me search", "let me see if i can 
            # said as done, with nothing searched (Nov 19, 13:34: "I've looked up some options for you" after a yes)
            "i've looked up", "i have looked up", "i've searched", "i have searched", "i've done a search",
            "i've done a web search", "i've run a search",
+           # Dec 16 call: "I've looked it up for you." with nothing searched
+           "i've looked it up", "i've looked that up", "i have looked it up", "i have looked that up", "i looked it up",
+           "i looked that up",
            # Dec 8 and Dec 9 calls: "I'll keep looking.", "I was just re-running my search.", "I'll try to find the
            # current prices for you." with nothing searched (Proposal 4 A1)
            "i'll try to find the current", "i'll try to find the latest", "i'll try to find the prices",
@@ -841,7 +882,15 @@ def _filler_turn(text: str, pending: list[str]) -> str | None:
     if not _FILLER_ONLY.match(text.strip()):
         return None
     real = [p for p in pending if not _FILLER_ONLY.match(p.strip())]   # "Also," then "um": still waiting
+    if real and re.match(r"^\W*othos\W*$", _as_othos(text).strip(), re.I):
+        return "name"      # "Othos." said to stop it: never a reason to go back over the turn before (Dec 17 call)
     return "answer_pending" if real else "silent"
+
+
+_PRESENCE = re.compile(r"\b(?:are you (?:still )?(?:there|listening|awake)|(?:can|do) you hear me)\b", re.I)
+# "Can you give me the opening hours for ...?": a thing asked for, though no question word
+_ASKS_FOR_THING = re.compile(r"\b(?:can|could|would|will) you (?:please )?(?:give|get|tell|show|find) me (?=(?:the|a|an|some)\b)",
+                             re.I)
 
 
 def _earlier_question(chat_ctx, consented: bool = True) -> str | None:
@@ -861,6 +910,8 @@ def _earlier_question(chat_ctx, consented: bool = True) -> str | None:
         # only with a yes
         if turnguard.blocks("search_earlier", said, skip=frozenset({"private"}) if consented else frozenset()):
             return None
+        if _PRESENCE.search(said):
+            continue   # "Are you there?" asks nothing to look up (Dec 16 call: a yes searched it)
         q = _searchable(said, chat_ctx)
         if q:
             if not consented and searchgate.why_not(said):
@@ -909,11 +960,11 @@ def _same_topic_question(chat_ctx) -> str | None:
 def _searchable(said: str, chat_ctx) -> str | None:
     """The search query for a turn that asks something ("Any new businesses in X?"), or None for small talk, so a
     promised lookup never searches "It's a sunny morning"."""
-    said = _as_othos(said)
+    said = _heard(_as_othos(said))
     if not (_QUESTION.search(said) or _SEARCH_WORDS.search(said) or _LOCAL_NEW.search(said) or _DEFINITION.search(said)
-            or _ASKS_SEARCH.search(said)):
+            or _ASKS_SEARCH.search(said) or _ASKS_FOR_THING.search(said)):
         return None
-    return _query_from(said, chat_ctx)
+    return _query_from(_ASKS_FOR_THING.sub("", said), chat_ctx)
 
 
 def _offered_lookup(chat_ctx) -> bool:
@@ -1008,6 +1059,10 @@ def _offer_topic(chat_ctx) -> str | None:
 _ASKS_SEARCH_STATUS = re.compile(
     r"^\W*(?:(?:othos|osos|okay|ok|so)\W+)*what(?:'s| has| is)? happen(?:ed|ing) (?:to|with) (?:your|the|that) "
     r"(?:last )?search(?:\W+othos)?\W*$", re.I)
+
+
+_NAMES_SEARCH = re.compile(r"\b(?:search(?:ed|ing)?|googl\w+|online|look(?:ed|ing)? (?:it|that|this|them) up)\b", re.I)
+_POINTS_AT_SEARCH = re.compile(r"\bwith (?:that|it)\W*$|\bwhat did you (?:find|turn up)\W*$", re.I)
 
 
 def _asks_search_status(text: str) -> bool:
@@ -1268,7 +1323,7 @@ def _closes_with_goodbye(text: str) -> bool:
 def _quick_reply(text: str, name: str | None, asked: str = "") -> str | None:
     """`asked` is Othos's previous reply (for "Well, thank you" after "How's your day?")."""
     global _quick_turn
-    if _STOP.match(text.strip()) or (len(re.findall(r"[\w']+", text)) <= 4 and _SHORT_STOP.search(text)
+    if _STOP.match(text.strip()) or notes_intent.means_stop(text) or (len(re.findall(r"[\w']+", text)) <= 4 and _SHORT_STOP.search(text)
                                      and not _NOT_STOP.search(text) and "?" not in text):
         return "Okay."
     if asked and _ASKED_MORE.search(asked) and (_NO_THANKS.match(text.strip()) or _says_no(text)):
@@ -1371,9 +1426,63 @@ _NOT_NOTES_TALK = re.compile(
     r"\bfor (?:his|her|their|my \w+'s|\w+'s) birthday\b", re.IGNORECASE)
 
 
+# A timetable anyone can look up is not the user's own schedule (Dec 16 call: "the schedule for the ... ferry" searched
+# the notes, then "I've looked it up" with nothing searched). Narrow: a kind of transport, or "look up the <Two Names>
+# schedule"; never with "my" or "our".
+_PUBLIC_TIMETABLE = re.compile(
+    r"\b(?:ferry|ferries|bus|train|light rail|shuttle|flight|boat|tide)\s+(?:schedules?|timetables?)\b|"
+    r"\b(?:schedules?|timetables?) (?:for|of) the (?:[\w'-]+ ){0,4}?(?:ferry|ferries|bus|train|light rail|shuttle|flight)\b|"
+    r"\b(?:look up|search(?: for)?|google) the (?-i:(?:[A-Z][\w'-]+ ){2,4})(?:schedules?|timetables?)\b", re.I)
+
+
+# "What time are the ferries from A to B?", "When is the next bus?": always looked up (Dec 17 call: "what time" was
+# taken as a question about the clock, so nothing was searched and the model made up the boats)
+_TRANSPORT = r"(?:ferry|ferries|bus|buses|train|trains|light rail|shuttle|sailings?)"
+_TIMETABLE_ASK = re.compile(
+    r"^\W*(?:(?:okay|ok|so|and|othos|hey|well|yes|please)\W+)*(?:"
+    r"(?:what time|when)\b[^.?!]{0,40}?\b" + _TRANSPORT + r"\b|"
+    r"(?:what(?:'s| is| are)?|when(?:'s| is| are)?|is there|are there|tell me|give me|can you tell me)\b[^.?!]{0,40}?"
+    r"\b(?:next|first|last) (?:[\w'-]+ ){0,3}?" + _TRANSPORT + r"\b|"
+    r"(?:what|when|tell me|give me|can you)\b[^.?!]{0,60}?\b" + _TRANSPORT + r"\b[^.?!]{0,60}?\b(?:times?|sailings|departures)\b)",
+    re.I)
+
+
+def _timetable_question(text: str) -> bool:
+    return any(_TIMETABLE_ASK.search(s) and (s.rstrip().endswith("?") or re.match(r"^\W*(?:\w+\W+){0,2}?(?:what|tell|give|can)\b", s, re.I))
+               for s in re.split(r"(?<=[.?!])\s+", text.replace("\u2019", "'")))
+
+
+def _public_timetable(text: str) -> bool:
+    return bool(_PUBLIC_TIMETABLE.search(text) or _timetable_question(text)) and not re.search(r"\b(?:my|our)\b", text, re.I)
+
+
+# speech-to-text writes "fairies" for "ferries": read as ferries when a timetable or a from-and-to is in the same turn
+# (the user, Dec 17: a schedule and locations should have pushed it to the right search). "Tell me about fairies in
+# Ireland" and fairy tales keep their fairies.
+_FAIRY = re.compile(r"\bfair(?:y|ies)\b(?!\s+(?:tales?|lights?|gardens?|dust|godmothers?|bread|cakes?|wings|rings?|doors?|"
+                    r"stor(?:y|ies)|floss))", re.I)
+_FERRY_SIGNS = re.compile(r"\b(?:schedules?|timetables?|sailings?|departures?|what time|next (?:one|fair)|"
+                          r"(?-i:[Ff]rom [A-Z][\w'-]+(?: [A-Z][\w'-]+)? to [A-Z])|(?-i:[Bb]etween [A-Z][\w'-]+(?: [A-Z][\w'-]+)? and [A-Z]))", re.I)
+# "No. When are the ferries?": the no is to what came before; the question is still a question
+_NO_THEN_ASK = re.compile(r"^\W*(?:(?:okay|ok|oh|well|um)\W+)*(?:no|nope|nah)\b\s*[.,!]\s*(?:(?:okay|ok|so|othos)\b\W*)*"
+                          r"(?=(?:when|where|what time|which|how much)\b[^?]{8,}\?)", re.I)
+
+
+def _heard(text: str) -> str:
+    """The turn as meant, for reading what it asks (never for what is saved in notes)."""
+    if not text or notes_intent.save_request(text) is not None:
+        return text
+    if _FERRY_SIGNS.search(text):
+        text = _FAIRY.sub(lambda m: "ferries" if m.group(0).lower().endswith("ies") else "ferry", text)
+    return _NO_THEN_ASK.sub("", text)
+
+
 def _asks_notes(text: str) -> bool:
     """The turn asks about the user's notes, once the look-alike words (_NOT_NOTES_TALK) are taken out."""
-    return bool(_ASKS_NOTES.search(_NOT_NOTES_TALK.sub(" ", text)))
+    text = _NOT_NOTES_TALK.sub(" ", text)
+    if _public_timetable(text):
+        text = _PUBLIC_TIMETABLE.sub(" ", text)
+    return bool(_ASKS_NOTES.search(text))
 
 
 _ASKS_SEARCH = re.compile(
@@ -1884,15 +1993,20 @@ def _query_from(text: str, chat_ctx) -> str | None:
     write it. 'Othos, what are the main islands in the US Virgin Islands? Please
     look it up as well.' -> 'what are the main islands in the US Virgin Islands?'"""
     asked_about = bool(_DEFINITION.search(text))   # "Tell me more about broadforks.": one word is a whole topic
+    # a "Wait." / "Hold on." said earlier and joined to this turn is not part of the question (Dec 13 call: searched
+    # "Wait. the history of quilting")
+    text = re.sub(r"^\W*(?:(?:(?:um|uh|hmm)\b\W*)|(?:(?:wait|hold on|hang on|sorry|er)\b\s*[.,!?;:…-]+\W*))+(?=\w)", "", text, flags=re.I) or text
     text = _without_small_talk(text) or text  # "Good morning, Othos. What's..." -> "What's..."
     # "Nicely done. Let's see. Othos can you tell me about..." was searched whole (Nov 10
     # call): with several sentences, search with the last one that asks something
     # speech-to-text can run a new question on with no stop: "...a bigger bedroom, so to Can you tell me what the prices
     # are...?" (Dec 9 call); the capital "Can you" is where it starts
+    if _timetable_question(text):
+        text = re.sub(r"\?\s+(?=(?:From|Between) [A-Z])", " ", text)
     sents = [s for s in re.split(r"(?<=[.!?])\s+|\s+(?=(?:Can|Could|Would|Will) you\b)", text.strip()) if s]
     if len(sents) > 1:
         asks = [s for s in sents if _QUESTION.search(s) or re.search(
-            r"\b(?:tell me|search|look up|look into|can you|could you|would you|find out|explain)\b", s, re.I)]
+            r"\b(?:tell me|search|google|look up|look into|can you|could you|would you|find out|explain)\b", s, re.I)]
         if asks:
             text = asks[-1]
     said_before = any(isinstance(i, llm.ChatMessage) and i.role == "user" for i in chat_ctx.items[:-1])
@@ -2155,7 +2269,29 @@ def _source_name(url: str) -> str:
     site = _site(url)
     if site.endswith(("stackexchange.com", "superuser.com")):
         return "Stack Exchange"
-    return _SOURCE_NAMES.get(site) or _OUTLET_NAMES.get(site) or site
+    if site.endswith(("wsdot.com", "wsdot.wa.gov")):
+        return "the Washington State Ferries website" if "ferr" in (url or "").lower() else \
+            "the Washington State Department of Transportation"
+    return _SOURCE_NAMES.get(site) or _OUTLET_NAMES.get(site) or _plain_site(site)
+
+
+def _plain_site(site: str) -> str:
+    """A site with no known name, said without its address: "bainbridgeisland.com" -> "the Bainbridgeisland website"."""
+    parts = [p for p in site.split(":")[0].split(".") if p]
+    if len(parts) < 2 or parts[-1].isdigit():
+        return site or "the web"
+    at = -3 if len(parts) > 2 and len(parts[-2]) <= 3 and len(parts[-1]) == 2 else -2      # "bbc.co.uk"
+    name = parts[at].replace("-", " ")
+    name = name.upper() if len(name) <= 3 else name[:1].upper() + name[1:]         # "cfa.org" -> "the CFA website"
+    return f"the {name} website"
+
+
+# a web address left in anything about to be spoken: said as the site's name
+_ADDRESS_SAID = re.compile(r"\b(?:https?://|www\.)[^\s<>()\"']*[^\s<>()\"'.,;:!?]", re.I)
+
+
+def _unaddressed(text: str) -> str:
+    return _ADDRESS_SAID.sub(lambda m: _source_name(m.group(0) if "//" in m.group(0) else "https://" + m.group(0)), text)
 
 
 def _outlet(r: dict) -> str:
@@ -2601,16 +2737,41 @@ _END_CALL = re.compile(
     r"\W+hang up(?:\W+(?:now|then|othos))*\W*$", re.I)
 
 
-async def _end_call(session=None, max_wait: float = 8.0) -> None:
-    """Hang up once the goodbye has been said: closing the room ends the call page's call."""
+def _machine_strained() -> bool:
+    """Memory so full the local model crawls (the self-check says so too). OTHOS_STRAIN_MEM changes the 92 %."""
+    try:
+        return psutil.virtual_memory().percent >= float(os.getenv("OTHOS_STRAIN_MEM", "92"))
+    except Exception:
+        return False
+
+
+async def _end_call(session=None, max_wait: float = 15.0) -> None:
+    """Hang up once the goodbye has been said: closing the room ends the call page's call. Waits until the goodbye's
+    speech has started and finished, then until its audio has played out (Dec 13 call: hung up while "Goodbye" was
+    still being spoken, because the speech counts as done before the slow voice's last audio reaches the call)."""
     await asyncio.sleep(0.8)
     deadline = time.monotonic() + max_wait
+    started = time.monotonic()
+    seen = False
     while session is not None and time.monotonic() < deadline:
         speech = session.current_speech
-        if speech is None or speech.done():
+        if speech is None:
+            # once said, there is no current speech any more (Dec 16 call: waited the full 6 s, and the user hung up)
+            if not seen and time.monotonic() - started < 6.0:     # the goodbye's speech isn't made yet (slow model or voice)
+                await asyncio.sleep(0.2)
+                continue
             break
+        if speech.done():
+            break
+        seen = True
         await asyncio.sleep(0.2)
-    await asyncio.sleep(0.5)  # the last word's audio is still on its way
+    try:
+        audio = session.output.audio if session is not None else None
+        if audio is not None:
+            await asyncio.wait_for(audio.wait_for_playout(), timeout=max(1.0, deadline - time.monotonic()))
+    except Exception as e:
+        log.info("goodbye playout not awaited: %s", type(e).__name__)
+    await asyncio.sleep(1.5)  # the last word's audio is still on its way
     try:
         ctx = get_job_context()
         log.info("ending the call by voice")
@@ -2771,6 +2932,23 @@ _NOT_CAMERA_LOOK = re.compile(
     r"\b(?:can|do) you see (?:why|what i mean|how|where i'?m coming from|the point|my point|that i'?m|i'?m)\b", re.I)
 
 
+_AI_BROWSER_ASK = re.compile(
+    r"\b(?:open|read|go to|pull up|bring up|load)\b.{0,100}?\b(?:in|with|using|on)\s+(?:the\s+)?"
+    r"(?:ai\s+browser|opera)\b", re.I)
+_URL_IN = re.compile(r"\bhttps?://[^\s<>\"']+|\b(?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|co|uk|ca|au)\b[^\s<>\"']*", re.I)
+
+
+def _ai_browser_url(text: str) -> str:
+    """The address in "open example.com in the AI browser" ('' unless the user asked for that browser by name)."""
+    if not _AI_BROWSER_ASK.search(text or ""):
+        return ""
+    m = _URL_IN.search(text)
+    if not m:
+        return ""
+    url = m.group(0).rstrip(".,;)")
+    return url if url.lower().startswith("http") else "https://" + url
+
+
 def _asks_look(text: str) -> bool:
     """Asking Othos to look with the camera (not "look at the game", "look into it")."""
     return bool(_ASKS_LOOK.search(text)) and not _NOT_CAMERA_LOOK.search(text)
@@ -2825,6 +3003,8 @@ def _tool_names_for(text: str, has_results: bool) -> set[str]:
             or (_news_query(text) and not _ASKS_NOTES.search(text)):  # "Anything new on Wired?"
         # "Any free crochet hat patterns?", "Are there any good OBS tutorials?", "Have there
         # been any Joomla security updates?": the user's topics, answered from the free sources first
+        names.add("web_search")
+    if _public_timetable(text):
         names.add("web_search")
     if searchctx.says_near_me(text) and not _ABOUT_OTHOS.search(plain):
         names.add("web_search")  # "Where's a butcher near me?", "Find me a coffee shop nearby": found by the contraction
@@ -3032,6 +3212,12 @@ class _SavedClaimFilter(_ClaimFilter):
         r"\bi(?:'ll| will) (?:remember|keep (?:that|this|it) in mind|make a note|note (?:that|it|this)(?: down)?|"
         r"save (?:that|this|it)|write (?:that|this|it) down)\b", re.I)
     TRUTH = "I haven't saved that as a note; say remember and what, and I'll save it."
+    # "I forgot to remove it. Okay, nothing saved." with the note still there (Dec 17 call)
+    _RX_CHANGED = re.compile(
+        r"\bi(?:'ve| have)? (?:just )?(?:removed|deleted|erased|forgot to (?:remove|delete|save))\b[^.?!]*?"
+        r"(?:\b(?:it|that|note|notes|reminder)\b)|\bnothing(?: was| is| has been|'s been)? saved\b|"
+        r"\b(?:the|that|your) (?:note|reminder) (?:is|was|has been) (?:removed|deleted|erased|gone)\b", re.I)
+    CHANGED_TRUTH = "I haven't changed your notes; say remove my last note, and I will."
 
     def __init__(self, found: bool = False):
         super().__init__()
@@ -3041,11 +3227,12 @@ class _SavedClaimFilter(_ClaimFilter):
     def _clean(self, s: str) -> str:
         out = []
         for sentence in re.split(r"(?<=[.!?])(\s+)", s):
-            if sentence.strip() and self._rx.search(sentence.strip()) and not _help_said(sentence):
+            changed = self._rx is self._RX and bool(self._RX_CHANGED.search(sentence.strip()))
+            if sentence.strip() and (changed or self._rx.search(sentence.strip())) and not _help_said(sentence):
                 if not self.replaced:
                     self.replaced = True
                     lead = re.match(r"\s*", sentence).group(0)
-                    out.append(lead + self.TRUTH)
+                    out.append(lead + (self.CHANGED_TRUTH if changed else self.TRUTH))
                 continue
             out.append(sentence)
         return "".join(out)
@@ -3397,11 +3584,16 @@ class _SpeechTidy:
 async def _tidied(text):
     """The voice's text stream through _SpeechTidy."""
     tidy = _SpeechTidy()
+    buf = ""
     async for chunk in text:
         if out := tidy.feed(chunk):
-            yield out
-    if out := tidy.flush():
-        yield out
+            buf += out
+            cut = max(buf.rfind(" "), buf.rfind("\n")) + 1      # an address split across pieces is held until whole
+            if cut:
+                yield _unaddressed(buf[:cut])
+                buf = buf[cut:]
+    if out := buf + tidy.flush():
+        yield _unaddressed(out)
 
 
 async def _respelled(text):
@@ -3429,6 +3621,8 @@ WEATHER_LOCATION = personal.weather_location()  # personal.json, or OTHOS_WEATHE
 # it goes into Othos's instructions (local model) and the weather search only.
 HOME_LOCATION = personal.home_location()
 BRAVE_ALL = os.getenv("OTHOS_BRAVE", "").strip().lower() == "all"   # every web search tries Brave first
+# the new search understanding (understand.py, search_flow.py); SEARCH_FLOW=old in .env goes back to the old code only
+NEW_SEARCH = os.getenv("SEARCH_FLOW", "new").strip().lower() != "old"
 _STATE_NAMES = {"WA": "Washington", "MO": "Missouri", "OR": "Oregon", "ID": "Idaho", "CA": "California", "MT": "Montana",
                 "AK": "Alaska", "NV": "Nevada", "AZ": "Arizona", "UT": "Utah", "CO": "Colorado", "TX": "Texas",
                 "NY": "New York", "FL": "Florida", "BC": "British Columbia"}
@@ -3984,6 +4178,8 @@ class Assistant(Agent):
         self._wait_rest = False  # this turn stopped mid-question ("What are its"): no reply until the rest comes
         self._brave_next = False  # the next web search goes to Brave (reviews, after an OpenStreetMap list)
         self._twitch_turns = 0   # Twitch was mentioned this recently (turns left)
+        self._search = SearchState()   # the new search understanding's view of the search (_search_turn)
+        self._no_search = False        # this turn said no to searching: nothing below may search
         self._allowed = set()    # tools the gate allowed this turn
         self._looking = False    # a look is in progress (one at a time)
         self._last_look = ("", 0.0)  # what the last look said, and when
@@ -4054,6 +4250,8 @@ class Assistant(Agent):
     def _source_reply(self, chat_ctx) -> str:
         """For an answer that didn't come from a search: "my own general knowledge", with an offer to look the topic
         up, worded so a yes searches it (_offer_topic). A searched answer's sites are named further on."""
+        if "the Washington State Ferries website" in _last_said(chat_ctx):
+            return "That came from the Washington State Ferries website."
         if self._results and _searched_lately(chat_ctx, SOURCE_LOOKBACK_TURNS):
             # "I'd like you to cite your source" about the breed list a search gave two turns before (Nov 21, 10:56
             # call: it said "my own general knowledge"): name that search's sites
@@ -4102,7 +4300,7 @@ class Assistant(Agent):
             return []
         if self._user_text:
             self._recent_user = (self._recent_user + [self._user_text])[-4:]
-        self._user_text = _as_othos(last.text_content or "")  # the chosen name reads as "Othos" here
+        self._user_text = _heard(_as_othos(last.text_content or ""))  # the chosen name reads as "Othos" here
         before = _unanswered(chat_ctx)
         if before and _dangling(before[-1]):
             if _whole_question(self._user_text):
@@ -4142,7 +4340,8 @@ class Assistant(Agent):
             log.info("web search not offered: points back to something private")
         if "web_search" in allowed and (
                 why := searchgate.why_not(self._user_text, _searched_lately(chat_ctx, SOURCE_LOOKBACK_TURNS),
-                                          everyday_kind=self._everyday_ask(self._user_text))):
+                                          everyday_kind=self._everyday_ask(self._user_text)
+                                          or _public_timetable(self._user_text))):
             allowed = allowed - {"web_search"}      # searchgate.py: it only ever takes a search away
             log.info("web search not offered: %s", why)     # the reason only, never the words
             if why == "not asked":
@@ -4150,6 +4349,10 @@ class Assistant(Agent):
                 self._gated_q = _searchable(self._user_text, chat_ctx) or ""
         if turnguard.blocks("notes_tools", guest=bool(self._guest)):
             allowed = allowed - {"save_note", "search_notes"}   # the owner's notes; the tools refuse too
+        if _ai_browser_url(self._user_text) and not turnguard.blocks("ai_browser", self._user_text, guest=bool(self._guest)):
+            allowed = {"read_in_ai_browser"}   # only when asked for by name, only for the owner; nothing else this turn
+        else:
+            allowed = allowed - {"read_in_ai_browser"}
         self._allowed = allowed
         by_name = llm.ToolContext(tools).function_tools
         # the notes tools stay with code (it saves and searches the notes itself): handing them to the model only made
@@ -4649,7 +4852,7 @@ class Assistant(Agent):
 
         def read():
             return selfcheck.gather(
-                _OLLAMA_ROOT, os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
+                _OLLAMA_ROOT, llm_server.model_name(),
                 health=llm_server.root() + "/health" if llm_server.enabled() else "",
                 workers=workers or [], gaming=bool(g and g.mode.on), camera=bool(_camera_publication()),
                 starting=llm_server.starting())
@@ -4678,6 +4881,7 @@ class Assistant(Agent):
         it names one of ours, otherwise drop the text."""
         last = chat_ctx.items[-1] if chat_ctx.items else None
         self._stop_read_ahead()   # a new turn: the model's slot is needed now
+        self._no_search = False
         self._cancel_show_thinking()
         if isinstance(last, llm.FunctionCallOutput) and self._verbatim:
             # search results already worded by code: speak them, skip the model (and read ahead meanwhile)
@@ -4698,6 +4902,13 @@ class Assistant(Agent):
         if isinstance(last, llm.ChatMessage) and last.role == "user":
             _note_her_sky(self._user_text)  # "it's actually gray outside" beats the reading
             offer_then, self._pending_offer = self._pending_offer, ""
+        if (isinstance(last, llm.ChatMessage) and last.role == "user" and (ferry := sources.ferry_ask(self._user_text))
+                and not searchgate.told_not(self._user_text) and not turnguard.blocks("offer_search", self._user_text)):
+            # today's sailings from the official page, worded by code; never a guess (Dec 17 call)
+            self._allowed, self._gated_q, self._pending_offer = set(), "", ""
+            log.info("ferry times asked: answered from the ferry service's page")
+            yield await sources.ferry_answer(*ferry)
+            return
         if isinstance(last, llm.ChatMessage) and last.role == "user" and _END_CALL.match(self._user_text.strip()):
             # "Othos, end the call": say goodbye, then hang up (code does it)
             log.info("end call asked for by voice")     # which command ran, never the words
@@ -4891,8 +5102,8 @@ class Assistant(Agent):
                     g = self._gaming
                     gaming_cpu = bool(g is not None and g.use_gaming_model)
                     yield about_othos.model_reply(
-                        g.cfg.gaming_model if gaming_cpu else os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
-                        "ollama" if gaming_cpu or not llm_server.enabled() else "llama-server", gaming_cpu)
+                        g.cfg.gaming_model if gaming_cpu else llm_server.model_name(),
+                        "llama-server" if llm_server.enabled() and (not gaming_cpu or llm_server.others_enabled()) else "ollama", gaming_cpu)
                 elif about == "version":
                     yield await asyncio.to_thread(about_othos.version_reply)
                 elif about == "online":
@@ -4937,6 +5148,18 @@ class Assistant(Agent):
                 yield _lookup_lead(self._user_text) + " "
                 yield await self._story_answer(q, self._user_text)
                 return
+        if NEW_SEARCH and isinstance(last, llm.ChatMessage) and last.role == "user":
+            try:
+                out = await self._search_turn(chat_ctx, offer_then)
+            except Exception:      # a fault in the new code never costs a reply: the code below carries on
+                log.exception("the new search understanding failed; the old code takes this turn")
+                out = None
+            if out is not None:
+                for piece in out:
+                    yield piece
+                return
+            if self._no_search:
+                tools = [f for n, f in llm.ToolContext(tools).function_tools.items() if n in self._allowed]
         if isinstance(last, llm.ChatMessage) and last.role == "user" and (reply := self._answer_to_offer(chat_ctx, offer_then)):
             # Decision 2: the answer to "Want me to look that up?": yes, save it for later, not now, or no
             if isinstance(reply, str):
@@ -5196,6 +5419,10 @@ class Assistant(Agent):
                 # "Also," on its own: the user is still talking; say nothing and wait for the rest
                 log.info("filler-only turn %r: no reply", self._user_text)
                 return
+            if filler == "name":
+                log.info("only the name: answered yes")
+                yield "Yes?"
+                return
             # "Oh," right after an unanswered turn cut that reply off: answer that turn instead (Nov 18, Sam)
             log.info("filler-only turn %r after an unanswered turn: answering that one", self._user_text)
             self._user_text = _as_othos(next(p for p in reversed(pending) if not _FILLER_ONLY.match(p.strip())))
@@ -5378,6 +5605,9 @@ class Assistant(Agent):
                 or _earlier_question(chat_ctx, consented=yes and _offered_lookup(chat_ctx))
             if q and turnguard.blocks("offer_search", q):
                 q = None
+            if self._no_search:
+                yield "Okay."          # the user said no: no search, whatever the model promised
+                return
             if not q and (helped := await _help_in_rest(held, stream)):
                 # nothing to search, but the reply goes on to say where to get help: say that
                 yield helped
@@ -5450,6 +5680,123 @@ class Assistant(Agent):
             ),
         )
 
+    # ---- the new search understanding (SEARCH_FLOW) ------------------------
+    def _sync_search(self, chat_ctx, offered: str) -> None:
+        """Brings the search state up to date from what really happened: the web_search calls in the conversation, the
+        results held here, and the offer waiting. "I searched" can only come from a call that is there."""
+        state, call, turns = self._search, None, 0
+        lately = False
+        for i in reversed(chat_ctx.items[:-1]):
+            if isinstance(i, llm.FunctionCall) and i.name in ("web_search", "more_results"):
+                lately = lately or turns < SOURCE_LOOKBACK_TURNS
+                if i.name == "web_search":
+                    call = i
+                    break
+            elif isinstance(i, llm.ChatMessage) and i.role == "user":
+                turns += 1
+        state.searched_turn = None if call is None else state.turn - turns
+        state.status, state.results, state.cursor = "none", [], self._cursor
+        if call is None:
+            state.request = Request()
+        else:
+            try:
+                q = str(json.loads(call.arguments or "{}").get("query") or "").strip()
+            except (ValueError, AttributeError):
+                q = ""
+            if q and q != state.request.query:      # a search started elsewhere: its words are all that is known
+                state.request = Request(subject=q)
+            out = next((i for i in chat_ctx.items
+                        if isinstance(i, llm.FunctionCallOutput) and i.call_id == call.call_id), None)
+            if out is None or out.is_error or (out.output or "").startswith("Search failed"):
+                state.status = "failed"
+            elif lately:
+                state.status, state.results = "found", list(self._results)
+        state.offer = Offer(Request(subject=offered), state.turn) if offered else None
+        state.held = Request(subject=self._held_offer) if self._held_offer else None
+
+    async def _search_turn(self, chat_ctx, offer_then: str) -> list | None:
+        """The new understanding of a turn: what to say or call for it, or None to leave it to the code below, which is
+        unchanged. It takes what that code doesn't understand: corrections, more ways of saying yes, no, more, "where
+        from?" and "did you search?", and a search asked for in words that code misses."""
+        text = self._user_text
+        if (_ASKED_WHAT_TO_SEARCH.search(_last_said(chat_ctx)) or _RESEARCH_ONLY.search(text)
+                or sources.twitch_channel_asked(text, self._twitch_turns > 0)
+                or (self._saved_search and _ASKS_SAVED.search(text))):     # "What did you find?": the saved results
+            return None
+        offered = offer_then
+        if not offered and _offered_lookup(chat_ctx):
+            offered = (_offer_topic(chat_ctx) or self._earlier_local(chat_ctx) or _earlier_question(chat_ctx)
+                       or _same_topic_question(chat_ctx) or "")
+        if offered and turnguard.blocks("offer_search", offered):
+            offered = ""
+        self._sync_search(chat_ctx, offered)
+        state, prior = self._search, self._recent_user[-1] if self._recent_user else ""
+        g = self._gaming
+        use_model = llm_server.enabled() and not (g is not None and g.use_gaming_model) and not _machine_strained()
+        turn = await understand_model.read(text, state, prior, use_model)
+        action = search_flow.decide(text, state, prior, turn=turn)
+        log.info("search understanding: %s -> %s", turn.kind, action.name)     # the kinds only, never the words
+        words = len(text.split())
+
+        def call(name: str, args: dict):
+            return llm.ChatChunk(id=f"othos-{name}", delta=llm.ChoiceDelta(role="assistant", tool_calls=[
+                llm.FunctionToolCall(name=name, arguments=json.dumps(args), call_id=f"{name}_{uuid.uuid4().hex[:12]}")]))
+
+        if turn.kind == "no":
+            self._no_search = True
+            self._allowed = self._allowed - {"web_search", "more_results"}
+            if "?" not in text:
+                self._gated_q = ""          # no "Want me to look that up?" right after a no
+            if offered and (turn.reason.startswith("model:") or (turn.reason == "told not to search" and words <= 6)):
+                if turn.answer == "later":
+                    self._held_offer = offered
+                    return ["Okay. Just say \"look that up now\" whenever you want it."]
+                return ["Okay."]
+            return None
+        if turn.kind == "more":
+            if self._results and self._cursor < len(self._results) and not self._news and words <= 8:
+                return [call("more_results", {"count": _count_from(text) or 4})]
+            return None
+        if turn.kind == "sources":
+            if state.searched_turn is None and not re.search(r"\b(?:sources?|web ?sites?|sites?|pages?|links?|url)\b", text, re.I):
+                return None
+            sites = list(dict.fromkeys(_source_name(r.get("url", "")) for r in self._results[:4] if r.get("url")))
+            if sites and _last_reply_searched(chat_ctx):
+                return [f"That came from {', '.join(sites[:-1]) + ' and ' + sites[-1] if len(sites) > 1 else sites[0]}."]
+            return [self._source_reply(chat_ctx)]
+        if turn.kind == "status":
+            # "Any luck with the garden?", "Is it done?" are talk: the turn must name the search, or point at one just run
+            if not (_NAMES_SEARCH.search(text) or state.searched_lately() and _POINTS_AT_SEARCH.search(text)):
+                return None
+            q = state.request.query.rstrip("?.!")
+            if state.status == "failed" and q:
+                return [f"My search for {q} didn't go through. Would you like me to search for {q} now?"]
+            return [_search_status(chat_ctx)]
+        if action.name != "search":
+            return None
+        query = action.query
+        if turn.kind == "search":
+            # only one asked for in words: "Is there a place locally with a ramp?" is offered, not searched
+            if (turn.reason != "asked" or "web_search" in self._allowed or self._allowed & {"search_notes", "look"}       # the code below has it
+                    or _ASKS_NOTES.search(text) or google_tools.asks_calendar(text) or _WHERE_LIVE.search(text)
+                    or _ASKS_QUAKE.search(text) or _ASKS_AIR.search(text)):
+                return None
+            own = ((_news_query(text) or [None])[0] or _local_query(text, self._recent_user, self._last_subject)
+                   or _query_from(text, chat_ctx))
+            if not own and any(turnguard.blocks("search_from_recent", x) for x in self._recent_user[-3:]):
+                return None
+            query = own or query
+        elif turn.kind == "yes":
+            plain = searchgate.offer_reply(text) in ("yes", "save") and offered
+            if plain or (self._held_offer and searchgate.brings_back(text)):
+                return None                 # the code below already does this one
+            self._held_offer = ""
+        if turnguard.blocks("offer_search", query) or (turn.kind == "correction" and turnguard.blocks("search_context", query)):
+            return None
+        self._save_next, self._answer_for, self._gated_q = action.read_later, query if turn.kind == "yes" else "", ""
+        lead = "I'll look that up and save it for you. " if action.read_later else _lookup_lead(text)
+        return [lead, call("web_search", {"query": query, "count": _count_from(text) or 4})]
+
     # ---- web search -------------------------------------------------------
     def _read_page(self, start: int, count: int, intro: str) -> str:
         """Results worded for speech by code: 'N. site: what it is.'"""
@@ -5477,7 +5824,7 @@ class Assistant(Agent):
             return text
         else:
             words = _ORDINALS if start == 0 else _ORDINALS[1:]  # a "more" page starts at "Next"
-            lines = [f"{words[min(i, len(words) - 1)]}, from {_site(r.get('url', ''))}: {_spoken_headline(r)}."
+            lines = [f"{words[min(i, len(words) - 1)]}, from {_source_name(r.get('url', ''))}: {_spoken_headline(r)}."
                      for i, r in enumerate(items)]
         more = self._cursor < len(self._results)
         tail = "Want to hear more?" if more else "That's everything I found."
@@ -5706,6 +6053,12 @@ class Assistant(Agent):
             self._verbatim = True
             log.info("search answer (Tavily): %s", spoken)
             return note + spoken
+        if _machine_strained():
+            # memory nearly full: the local model reads the results at 1-5 words a second (Dec 13 call: no search was
+            # ever answered, 65 s and more). Read them out by code instead, as a list.
+            log.info("machine strained (memory %.0f%%): results read out by code, not summarised by the model",
+                     psutil.virtual_memory().percent)
+            return self._read_page(0, count, note + "Here's what I found.")
         if engine:
             self._say_first = note
         extra = f" Name up to {asked_n}." if asked_n else ""
@@ -6322,6 +6675,25 @@ class Assistant(Agent):
         intro = "Here are the headlines." if self._cursor == 0 else "Here's more."  # after a news summary
         return self._read_page(self._cursor, count, intro)
 
+    # ---- AI-only Opera ------------------------------------------------------
+    @function_tool()
+    async def read_in_ai_browser(self, context: RunContext, url: str) -> str:
+        """Open a web page in the AI browser (Opera) and read what is on it. Only when the user asks for that browser.
+
+        Args:
+            url: The web address to open.
+        """
+        if self._guest or turnguard.blocks("ai_browser", self._user_text, guest=bool(self._guest)):
+            return "I can't do that right now."
+        url = _ai_browser_url(self._user_text) or url   # the user's own words win over what the model wrote
+        try:
+            text = await opera_browser.read_page(url)
+        except opera_browser.OperaBrowserError as e:
+            log.info("AI browser failed: %s", e)
+            return str(e)
+        log.info("AI browser read %d characters", len(text))
+        return text[:3000] or "The page had no text on it."
+
     # ---- camera -----------------------------------------------------------
     @function_tool()
     async def look(self, context: RunContext, question: str = "") -> str:
@@ -6361,6 +6733,15 @@ class Assistant(Agent):
                 prompt = _DETAIL_PROMPT  # "Do you notice anything else?"
 
             async def ask(p: str) -> str:
+                if llm_server.others_enabled():
+                    # the camera model on its own llama-server (Dec 18): started now if it isn't running; it leaves
+                    # memory by itself after a few idle minutes
+                    if not await asyncio.to_thread(llm_server.other_running, "vision"):
+                        await asyncio.to_thread(llm_server.other_start, "vision", "", 90.0)
+                    r = await llm_server._http().post(f"{llm_server.other_root('vision')}/v1/chat/completions",
+                                                      timeout=90, json=llm_server.vision_body(p, pic))
+                    r.raise_for_status()
+                    return llm_server.vision_text(r.json())
                 async with httpx.AsyncClient() as client:
                     r = await client.post(f"{_OLLAMA_ROOT}/api/generate", timeout=90, json={
                         "model": VISION_MODEL, "prompt": p, "stream": False, "images": [pic],
@@ -6572,6 +6953,7 @@ server = AgentServer(
 def prewarm(proc: JobProcess):
     # Runs once when the worker starts, before any session
     proc.userdata["vad"] = silero.VAD.load()
+    atexit.register(opera_browser.shutdown)   # the AI Opera, if this process started one, never outlives the call
     # Each call runs in its own process; make the search client here, before the
     # call, so the first search doesn't spend ~0.7 s setting it up
     global _tavily, _embed_client
@@ -6601,15 +6983,16 @@ def _ssl_context() -> ssl.SSLContext:
     return sources.ssl_context()  # one shared list for the model and the free sources
 
 
-def _llm_client(ollama: bool = False):
+def _llm_client(ollama: bool = False, base: str = ""):
     """The conversation's client: llama-server when voice-llm.json says so, else Ollama. ollama=True: always Ollama
-    (gaming mode's model stays there)."""
+    (gaming mode's model, when "other_models" is "ollama"). base: another server's address (gaming mode's own
+    llama-server)."""
     import openai as openai_sdk
-    ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
+    ollama_url = base or os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
     # the same settings LiveKit's plugin uses for its own client
     return openai_sdk.AsyncClient(
         api_key="ollama",
-        base_url=ollama_url if ollama or not llm_server.enabled() else llm_server.root() + "/v1",
+        base_url=ollama_url if base or ollama or not llm_server.enabled() else llm_server.root() + "/v1",
         max_retries=0,
         http_client=httpx.AsyncClient(
             verify=_ssl_context(),
@@ -6761,7 +7144,7 @@ async def entrypoint(ctx: JobContext):
         # (openai.LLM rather than with_ollama, which can't pass keep_alive: it
         # keeps llama loaded between calls instead of unloading after 5 minutes)
         llm=openai.LLM(
-            model=os.getenv("OLLAMA_MODEL", "llama3.2:3b"),
+            model=llm_server.model_name(),
             client=llm_client,  # made with the shared certificate list (_llm_client)
             # llama-server: the call's own slot, keeping what's been read; Ollama: stay loaded between calls
             extra_body=llm_server.request_extras() if llm_server.enabled() else {"keep_alive": KEEP_ALIVE},
@@ -6823,16 +7206,25 @@ async def entrypoint(ctx: JobContext):
     monitor = gaming.GamingMonitor(session, _OLLAMA_ROOT, KEEP_ALIVE)
     gaming_client = llm_client
     if llm_server.enabled():
-        # the conversation is on llama-server; gaming mode's model stays in Ollama, and Ollama's copy of the
-        # normal model is never loaded (it would double the memory)
-        gaming_client = _llm_client(ollama=True)
+        # the conversation is on llama-server. Gaming mode's model runs on its own llama-server (on the processor
+        # only) unless "other_models" says "ollama"; Ollama's copy of the normal model is never loaded either way
+        if llm_server.others_enabled():
+            gaming_client = _llm_client(base=llm_server.other_root("gaming") + "/v1")
+            monitor.engine = "llama-server"
+        else:
+            gaming_client = _llm_client(ollama=True)
         ctx.add_shutdown_callback(gaming_client.close)
         monitor.normal_on_ollama = False
-        asyncio.create_task(llm_server.warm(str(assistant.instructions)))   # instructions read while greeting
+
+        async def warm(instructions: str = str(assistant.instructions)):
+            await llm_server.warm(instructions)          # instructions read while greeting
+            if NEW_SEARCH:
+                await understand_model.warm()            # then the search examples, in the other slot
+        asyncio.create_task(warm())
     monitor.cpu_llm = openai.LLM(
         model=monitor.cfg.gaming_model,
-        client=gaming_client,  # an Ollama client (the model name goes with each request)
-        extra_body={"keep_alive": KEEP_ALIVE},
+        client=gaming_client,  # a client for gaming mode's server (the model name goes with each request)
+        extra_body={"cache_prompt": True} if monitor.engine == "llama-server" else {"keep_alive": KEEP_ALIVE},
     )
     assistant._gaming = monitor
     weather_task = asyncio.create_task(_fetch_weather())  # runs while the call connects
@@ -6840,6 +7232,9 @@ async def entrypoint(ctx: JobContext):
     # "calls come first": the workers hold their heavy steps while this file is fresh (worker_shared.call_on)
     call_flag = _CallOn()
     ctx.add_shutdown_callback(call_flag.end)
+    async def _close_ai_opera():
+        opera_browser.shutdown()
+    ctx.add_shutdown_callback(_close_ai_opera)
     call_flag.start()
     await session.start(room=ctx.room, agent=assistant)
     monitor.start()

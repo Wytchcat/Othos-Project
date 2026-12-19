@@ -38,6 +38,14 @@ class Stopped(Exception):
         self.reason = reason
 
 
+def _popen_apart(cmd, creationflags: int = 0, **kw) -> subprocess.Popen:
+    """Start something that must outlive this worker's window: outside its Windows job, where the job allows that."""
+    try:
+        return subprocess.Popen(cmd, creationflags=creationflags | 0x01000000, **kw)     # CREATE_BREAKAWAY_FROM_JOB
+    except PermissionError:     # in a job that doesn't allow it (not Firestarter's): start it the ordinary way
+        return subprocess.Popen(cmd, creationflags=creationflags, **kw)
+
+
 def _set_priority(proc: subprocess.Popen | None, low: bool) -> None:
     """Below-normal priority for a process the worker started (and its children)."""
     if proc is None or proc.poll() is not None:
@@ -101,9 +109,10 @@ class OllamaBackend:
             # Its output goes to NUL, not this worker's own: otherwise Ollama inherits the worker's log
             # (logs\worker.log, smithy.log) and holds it open, and the app can't start its worker again
             # while Ollama runs ("Worker stopped", Nov 14).
-            subprocess.Popen(f'cmd.exe /d /s /c "start "" /B "{exe}" serve >> "{log_dir / "ollama.log"}" 2>&1"',
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             creationflags=subprocess.CREATE_NO_WINDOW)
+            # and outside Firestarter's job (WorkerJob in app\\WorkerApp.cs), which ends with its window
+            _popen_apart(f'cmd.exe /d /s /c "start "" /B "{exe}" serve >> "{log_dir / "ollama.log"}" 2>&1"',
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
             log.info("Ollama wasn't running: started it hidden, apart from this worker")
         if not _wait_http(f"{self.url}/api/version", 30):
             raise RuntimeError(f"Ollama isn't answering at {self.url}")
