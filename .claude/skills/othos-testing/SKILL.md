@@ -15,6 +15,10 @@ it in every repo and on the PC in the same step; the repos are the source, the P
 - **Not shared:** what "done" means. The user writes the done criteria, in the prompt that starts each piece of
   work (work is built in pieces, so each piece has its own). Each project writes its own when a piece starts.
 
+## Two rules for every project
+- **Run `bash scripts/check.sh` before a pull request** (from the repo root; it must end "All checks passed"). What it leaves out still needs its usual run on the PC.
+- **Tests are read-only.** Never edit, delete, skip or weaken a test file or test folder to make a check pass. Fix the code; if a test looks wrong, ask the user before touching it. New work still gets new tests. `scripts/check-skip.txt` may list only tests that need Windows or take over 2 minutes, never a failing one, and a PR that adds to it says so.
+
 ## The rules
 Read `references/testing-rules.md` first. In short:
 

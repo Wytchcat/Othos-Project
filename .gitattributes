@@ -1,0 +1,3 @@
+
+# scripts/check.sh runs under bash, also on Windows: keep Unix line endings
+scripts/* text eol=lf
